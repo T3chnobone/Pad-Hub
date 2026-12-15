@@ -8,10 +8,19 @@ controller, lobby, profile, score and menu information with any game or tool tha
   menu control).
 - **PS4 / PS5:** pick a light bar colour from the swatches or the R/G/B sliders. The colour is
   remembered per pad (by serial) in `pad-hub.ini`. "Default" hands it back to SDL's player colour.
-- **Xbox 360:** Windows lights the ring quadrant from the pad's XInput slot. The hub reads that slot
-  and shows the same quadrant lit on the picture and on a larger ring badge. No driver swap is needed
-  or done, so the hub can't change which quadrant is lit.
+- **Xbox 360:** Windows lights the ring quadrant from the pad's XInput slot. The hub reads XInput
+  itself and matches each pad to its slot, then shows the same quadrant lit on the picture and on a
+  larger ring badge. (SDL's player index is not the slot: SDL reads Xbox pads through Raw Input and
+  numbers every pad, PS ones included, in the order they were found.) With one Xbox pad the match is
+  instant; with several, press any button on a pad and its card picks up the right quadrant. No driver
+  swap is needed or done, so the hub can't change which quadrant is lit.
 - **Rumble** buzzes a pad so you can tell which one it is. Pressing any button on a pad flashes its card.
+- **Settings** page: pin the window to any screen corner, the top, bottom, left or right edge, or leave
+  it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
+  fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.
+  The same page has **Turn all pads off when Pad Hub quits** (on by default): wireless Xbox pads are
+  powered off through XInput, PS4/PS5 pads on Bluetooth are disconnected (which switches them off), and
+  wired pads have their light bars turned off.
 
 ## Running
 
@@ -19,7 +28,7 @@ controller, lobby, profile, score and menu information with any game or tool tha
 the build copies both.
 
 - Closing the window keeps the hub running in the tray. Click the tray icon to open it again, or
-  right-click it for **Start with Windows**, **Keep light bar colours if a game resets them**, and **Quit**.
+  right-click it for **Settings**, **Start with Windows**, **Keep light bar colours if a game resets them**, and **Quit**.
 - Launching the exe again opens the running hub instead of starting a second one.
 - `--background` starts hidden in the tray (this is what Start with Windows uses).
 - `--demo` adds four fake pads; `--snapshot file.png --demo` renders one frame to a PNG and exits.

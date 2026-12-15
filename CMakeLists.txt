@@ -11,8 +11,8 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(PADHUB_SDL2_DLL "C:/Program Files (x86)/Steam/steamapps/sourcemods/gesource/bin/SDL2.dll" CACHE FILEPATH "SDL2.dll copied next to the exe")
 
 add_executable(pad-hub WIN32
-	src/main.cpp src/hub.cpp src/json.cpp src/sdl_dyn.cpp src/log.cpp
-	src/hub.h src/json.h src/sdl_dyn.h src/log.h)
+	src/main.cpp src/hub.cpp src/json.cpp src/sdl_dyn.cpp src/log.cpp src/padpower.cpp
+	src/hub.h src/json.h src/sdl_dyn.h src/log.h src/padpower.h)
 target_compile_definitions(pad-hub PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
 target_compile_options(pad-hub PRIVATE /W3 /utf-8)
 

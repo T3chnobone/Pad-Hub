@@ -103,6 +103,7 @@ enum
 	X( SDL_RenderCopy, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Rect *, const SDL_Rect * ), 1 ) \
 	X( SDL_RenderGeometry, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Vertex *, int, const int *, int ), 1 ) \
 	X( SDL_RenderSetClipRect, int, ( SDL_Renderer *, const SDL_Rect * ), 1 ) \
+	X( SDL_RenderSetScale, int, ( SDL_Renderer *, float, float ), 1 ) \
 	X( SDL_RenderPresent, void, ( SDL_Renderer * ), 1 ) \
 	X( SDL_RenderReadPixels, int, ( SDL_Renderer *, const SDL_Rect *, Uint32, void *, int ), 1 ) \
 	X( SDL_CreateTexture, SDL_Texture *, ( SDL_Renderer *, Uint32, int, int, int ), 1 ) \
@@ -125,6 +126,7 @@ enum
 	X( SDL_GameControllerName, const char *, ( SDL_GameController * ), 1 ) \
 	X( SDL_GameControllerGetType, int, ( SDL_GameController * ), 1 ) \
 	X( SDL_GameControllerGetPlayerIndex, int, ( SDL_GameController * ), 1 ) \
+	X( SDL_GameControllerGetButton, Uint8, ( SDL_GameController *, int ), 1 ) \
 	X( SDL_GameControllerSetPlayerIndex, void, ( SDL_GameController *, int ), 1 ) \
 	X( SDL_GameControllerGetVendor, Uint16, ( SDL_GameController * ), 1 ) \
 	X( SDL_GameControllerGetProduct, Uint16, ( SDL_GameController * ), 1 ) \

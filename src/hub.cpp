@@ -7,6 +7,7 @@
 #include <algorithm>
 #include "hub.h"
 #include "log.h"
+#include "padpower.h"
 
 #pragma comment( lib, "ws2_32.lib" )
 
@@ -346,6 +347,7 @@ void Hub::OnDeviceAdded( int deviceIndex )
 	p.playerIndex = SDL_GameControllerGetPlayerIndex( gc );
 	p.power = SDL_JoystickCurrentPowerLevel( joy );
 	p.key = !p.serial.empty() ? "serial:" + p.serial : "guid:" + p.guid + "@" + p.path;
+	if ( _strnicmp( p.path.c_str(), "XInput#", 7 ) == 0 ) p.xinputSlot = atoi( p.path.c_str() + 7 );   // SDL's XInput driver
 
 	if ( p.hasLed && ParseRgb( Setting( "led." + p.key ), p.led ) )
 	{
@@ -357,6 +359,7 @@ void Hub::OnDeviceAdded( int deviceIndex )
 	Log( "Connected %s: %s [%s] player index %d, led %d, path %s", p.id.c_str(), p.name.c_str(), TypeKey( p.type ),
 		p.playerIndex, p.hasLed, p.path.c_str() );
 	pads.push_back( p );
+	m_lastSlotScan = 0;   // look for its XInput slot straight away
 	ApplyPlayerLeds();
 	Dirty();
 }
@@ -399,6 +402,7 @@ void Hub::AddDemoPads()
 		p.type = d.type;
 		p.name = d.name;
 		p.playerIndex = d.idx;
+		if ( d.type == PADTYPE_XBOX360 || d.type == PADTYPE_XBOXONE ) p.xinputSlot = d.idx;
 		p.hasLed = d.led;
 		p.ledSet = d.led;
 		p.led[ 0 ] = ( Uint8 )d.r; p.led[ 1 ] = ( Uint8 )d.g; p.led[ 2 ] = ( Uint8 )d.b;
@@ -483,7 +487,7 @@ Pad *Hub::Resolve( const Json &m, bool allowPlayer )
 	int xinput = ( int )m.num( "xinput", 0 );
 	if ( xinput >= 1 && xinput <= 4 )
 		for ( auto &p : pads )
-			if ( ( p.type == PADTYPE_XBOX360 || p.type == PADTYPE_XBOXONE ) && p.playerIndex == xinput - 1 ) return &p;
+			if ( p.xinputSlot == xinput - 1 ) return &p;
 	std::string guid = m.str( "guid" );
 	if ( !guid.empty() )
 		for ( auto &p : pads ) if ( _stricmp( p.guid.c_str(), guid.c_str() ) == 0 ) return &p;
@@ -588,8 +592,7 @@ Json Hub::PadJson( const Pad &p ) const
 	j.set( "vendor", p.vendor );
 	j.set( "product", p.product );
 	j.set( "player_index", p.playerIndex );
-	bool xinput = ( p.type == PADTYPE_XBOX360 || p.type == PADTYPE_XBOXONE ) && p.playerIndex >= 0 && p.playerIndex < 4;
-	j.set( "xinput", xinput ? Json( p.playerIndex + 1 ) : Json() );
+	j.set( "xinput", p.xinputSlot >= 0 ? Json( p.xinputSlot + 1 ) : Json() );
 	j.set( "battery", PowerName( p.power ) );
 	j.set( "has_led", p.hasLed );
 	if ( p.hasLed && p.ledSet )
@@ -833,6 +836,132 @@ void Hub::DropClient( HubClient &c )
 	Dirty();
 }
 
+// ---------------------------------------------------------------------------
+// XInput slots
+// ---------------------------------------------------------------------------
+// Windows lights an Xbox 360 pad's ring from its XInput slot. SDL usually reads
+// Xbox pads through Raw Input, which has no slot, so SDL's player index is just
+// its own count of pads (PS pads included) and often differs from the ring.
+// The hub reads XInput itself and matches each SDL pad to its slot: straight
+// away when only one pad and one slot are unmatched, otherwise by comparing the
+// buttons held on the SDL pad with the buttons held in each XInput slot.
+static bool UsesXInput( const Pad &p )
+{
+	return !p.demo && p.gc && ( p.type == PADTYPE_XBOX360 || p.type == PADTYPE_XBOXONE || _strnicmp( p.path.c_str(), "XInput#", 7 ) == 0 );
+}
+
+static unsigned short SdlButtonsAsXInput( SDL_GameController *gc )
+{
+	static const struct { int sdl; unsigned short xi; } map[] = {
+		{ 0, XI_A }, { 1, XI_B }, { 2, XI_X }, { 3, XI_Y }, { 4, XI_BACK }, { 6, XI_START }, { 7, XI_LTHUMB }, { 8, XI_RTHUMB },
+		{ 9, XI_LSHOULDER }, { 10, XI_RSHOULDER }, { 11, XI_DPAD_UP }, { 12, XI_DPAD_DOWN }, { 13, XI_DPAD_LEFT }, { 14, XI_DPAD_RIGHT },
+	};
+	unsigned short m = 0;
+	for ( auto &b : map )
+		if ( SDL_GameControllerGetButton( gc, b.sdl ) ) m |= b.xi;
+	return m;
+}
+
+void Hub::UpdateXInputSlots( Uint32 now )
+{
+	bool scan = m_lastSlotScan == 0 || now - m_lastSlotScan > 1000;
+	bool anyXInput = false, anyHeld = false;
+	unsigned short held[ 64 ] = {};
+	for ( size_t i = 0; i < pads.size() && i < 64; ++i )
+	{
+		if ( !UsesXInput( pads[ i ] ) ) continue;
+		anyXInput = true;
+		held[ i ] = SdlButtonsAsXInput( pads[ i ].gc );
+		if ( held[ i ] || pads[ i ].xinputSlot < 0 ) anyHeld = true;
+	}
+	if ( !anyXInput || ( !scan && !anyHeld ) ) return;
+
+	// Reading an empty slot is slow, so empty slots are only checked once a second.
+	unsigned short btn[ 4 ] = {};
+	bool conn[ 4 ] = {};
+	for ( int s = 0; s < 4; ++s )
+		if ( scan || m_slotConnected[ s ] ) conn[ s ] = XI_GetButtons( s, &btn[ s ] );
+	if ( scan )
+	{
+		m_lastSlotScan = now ? now : 1;
+		for ( int s = 0; s < 4; ++s ) m_slotConnected[ s ] = conn[ s ];
+		for ( auto &p : pads )
+			if ( p.xinputSlot >= 0 && p.xinputSlot < 4 && !conn[ p.xinputSlot ] && UsesXInput( p ) && _strnicmp( p.path.c_str(), "XInput#", 7 ) != 0 )
+			{
+				p.xinputSlot = -1;
+				Dirty();
+			}
+	}
+
+	bool claimed[ 4 ] = {};
+	int unmatched = 0;
+	Pad *lone = nullptr;
+	for ( auto &p : pads )
+	{
+		if ( p.xinputSlot >= 0 && p.xinputSlot < 4 ) claimed[ p.xinputSlot ] = true;
+		else if ( UsesXInput( p ) ) { ++unmatched; lone = &p; }
+	}
+	int freeSlots = 0, freeSlot = -1;
+	for ( int s = 0; s < 4; ++s )
+		if ( conn[ s ] && !claimed[ s ] ) { ++freeSlots; freeSlot = s; }
+	if ( unmatched == 1 && freeSlots == 1 && scan )
+	{
+		lone->xinputSlot = freeSlot;
+		claimed[ freeSlot ] = true;
+		Log( "%s is in XInput slot %d (only one left)", lone->id.c_str(), freeSlot + 1 );
+		Dirty();
+	}
+
+	for ( size_t i = 0; i < pads.size() && i < 64; ++i )
+	{
+		Pad &p = pads[ i ];
+		if ( !UsesXInput( p ) || !held[ i ] || _strnicmp( p.path.c_str(), "XInput#", 7 ) == 0 ) continue;
+		if ( p.xinputSlot >= 0 && conn[ p.xinputSlot ] && btn[ p.xinputSlot ] == held[ i ] ) { p.slotVotes = 0; continue; }
+		int match = -1, matches = 0;
+		for ( int s = 0; s < 4; ++s )
+			if ( conn[ s ] && btn[ s ] == held[ i ] && s != p.xinputSlot ) { match = s; ++matches; }
+		if ( matches != 1 ) continue;
+		if ( p.xinputSlot >= 0 )
+		{
+			// Already matched but the buttons say otherwise: only move it once that holds for a few reads.
+			if ( p.slotCandidate == match ) ++p.slotVotes; else { p.slotCandidate = match; p.slotVotes = 1; }
+			if ( p.slotVotes < 5 ) continue;
+		}
+		else if ( claimed[ match ] ) continue;
+		for ( auto &o : pads )
+			if ( &o != &p && o.xinputSlot == match ) o.xinputSlot = -1;   // the other pad gets matched again
+		Log( "%s is in XInput slot %d (matched by buttons)", p.id.c_str(), match + 1 );
+		p.xinputSlot = match;
+		p.slotVotes = 0;
+		claimed[ match ] = true;
+		Dirty();
+	}
+}
+
+void Hub::TurnPadsOff()
+{
+	bool lights = false;
+	for ( auto &p : pads )
+	{
+		if ( !p.gc ) continue;
+		if ( p.hasLed )
+		{
+			if ( p.type == PADTYPE_PS5 ) SDL_GameControllerSetPlayerIndex( p.gc, -1 );   // player dots off
+			SDL_GameControllerSetLED( p.gc, 0, 0, 0 );
+			lights = true;
+		}
+		if ( p.xinputSlot >= 0 )
+			Log( "%s: XInput power off slot %d %s", p.id.c_str(), p.xinputSlot + 1, XI_PowerOff( p.xinputSlot ) ? "sent" : "not available" );
+	}
+	if ( lights ) Sleep( 300 );   // SDL sends light changes from its own thread; let them go out
+	for ( auto &p : pads )
+	{
+		if ( !p.gc || ( p.type != PADTYPE_PS4 && p.type != PADTYPE_PS5 ) || p.serial.empty() ) continue;
+		// Only does anything for a pad connected over Bluetooth; a wired pad just keeps its lights off.
+		if ( BT_Disconnect( p.serial ) ) Log( "%s: Bluetooth link dropped, pad switches off", p.id.c_str() );
+	}
+}
+
 void Hub::Tick( Uint32 now )
 {
 	// accept
@@ -901,6 +1030,8 @@ void Hub::Tick( Uint32 now )
 			}
 		}
 	}
+
+	UpdateXInputSlots( now );
 
 	// drop dead clients
 	for ( size_t i = 0; i < m_clients.size(); )
