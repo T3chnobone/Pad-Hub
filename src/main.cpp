@@ -1,0 +1,932 @@
+// Pad Hub: a small background app that owns SDL2 game controllers and shares
+// controller / lobby / score / menu info with games over localhost.
+// The window shows each pad with its picture, lets you set PS4/PS5 light bar
+// colours, and mirrors the Xbox 360 ring quadrant Windows lit for its XInput slot.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#include <wincodec.h>
+#include <math.h>
+#include <stdio.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include "sdl_dyn.h"
+#include "hub.h"
+#include "log.h"
+
+#pragma comment( lib, "windowscodecs.lib" )
+#pragma comment( lib, "ole32.lib" )
+#pragma comment( lib, "shell32.lib" )
+#pragma comment( lib, "gdi32.lib" )
+#pragma comment( lib, "user32.lib" )
+#pragma comment( lib, "advapi32.lib" )
+
+static const wchar_t *kMsgClass = L"PadHubTrayWindow";
+static const UINT WM_TRAY = WM_APP + 1;
+static const UINT WM_SHOWHUB = WM_APP + 2;
+enum { IDM_OPEN = 100, IDM_STARTUP, IDM_KEEPLED, IDM_QUIT };
+
+static Hub g_hub;
+static SDL_Window *g_window = nullptr;
+static SDL_Renderer *g_ren = nullptr;
+static HWND g_msgWnd = nullptr;
+static HICON g_trayIcon = nullptr;
+static bool g_running = true;
+static bool g_wantShow = false;
+static UINT g_taskbarCreated = 0;
+static IWICImagingFactory *g_wic = nullptr;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+static std::wstring Widen( const std::string &s )
+{
+	if ( s.empty() ) return L"";
+	int n = MultiByteToWideChar( CP_UTF8, 0, s.c_str(), ( int )s.size(), nullptr, 0 );
+	std::wstring w( n, 0 );
+	MultiByteToWideChar( CP_UTF8, 0, s.c_str(), ( int )s.size(), &w[ 0 ], n );
+	return w;
+}
+
+static std::wstring ExeDir()
+{
+	wchar_t path[ MAX_PATH ];
+	GetModuleFileNameW( NULL, path, MAX_PATH );
+	wchar_t *slash = wcsrchr( path, L'\\' );
+	if ( slash ) slash[ 1 ] = 0;
+	return path;
+}
+
+// ---------------------------------------------------------------------------
+// Images (WIC)
+// ---------------------------------------------------------------------------
+struct Image { std::vector<uint32_t> px; int w = 0, h = 0; };
+
+static bool LoadImageFile( const std::wstring &path, int tw, int th, Image &out )
+{
+	if ( !g_wic ) return false;
+	IWICBitmapDecoder *dec = nullptr;
+	IWICBitmapFrameDecode *frame = nullptr;
+	IWICBitmapScaler *scaler = nullptr;
+	IWICFormatConverter *conv = nullptr;
+	bool ok = false;
+	if ( SUCCEEDED( g_wic->CreateDecoderFromFilename( path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec ) ) &&
+		SUCCEEDED( dec->GetFrame( 0, &frame ) ) )
+	{
+		IWICBitmapSource *src = frame;
+		UINT w, h;
+		frame->GetSize( &w, &h );
+		if ( tw > 0 && th > 0 && SUCCEEDED( g_wic->CreateBitmapScaler( &scaler ) ) &&
+			SUCCEEDED( scaler->Initialize( frame, tw, th, WICBitmapInterpolationModeFant ) ) )
+		{
+			src = scaler; w = tw; h = th;
+		}
+		if ( SUCCEEDED( g_wic->CreateFormatConverter( &conv ) ) &&
+			SUCCEEDED( conv->Initialize( src, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom ) ) )
+		{
+			out.w = w; out.h = h;
+			out.px.resize( ( size_t )w * h );
+			ok = SUCCEEDED( conv->CopyPixels( nullptr, w * 4, w * h * 4, ( BYTE * )out.px.data() ) );
+		}
+	}
+	if ( conv ) conv->Release();
+	if ( scaler ) scaler->Release();
+	if ( frame ) frame->Release();
+	if ( dec ) dec->Release();
+	return ok;
+}
+
+static bool SavePng( const std::wstring &path, const uint32_t *px, int w, int h )
+{
+	IWICStream *stream = nullptr;
+	IWICBitmapEncoder *enc = nullptr;
+	IWICBitmapFrameEncode *frame = nullptr;
+	bool ok = false;
+	if ( SUCCEEDED( g_wic->CreateStream( &stream ) ) && SUCCEEDED( stream->InitializeFromFilename( path.c_str(), GENERIC_WRITE ) ) &&
+		SUCCEEDED( g_wic->CreateEncoder( GUID_ContainerFormatPng, nullptr, &enc ) ) && SUCCEEDED( enc->Initialize( stream, WICBitmapEncoderNoCache ) ) &&
+		SUCCEEDED( enc->CreateNewFrame( &frame, nullptr ) ) && SUCCEEDED( frame->Initialize( nullptr ) ) )
+	{
+		WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+		frame->SetSize( w, h );
+		frame->SetPixelFormat( &fmt );
+		ok = SUCCEEDED( frame->WritePixels( h, w * 4, w * h * 4, ( BYTE * )px ) ) && SUCCEEDED( frame->Commit() ) && SUCCEEDED( enc->Commit() );
+	}
+	if ( frame ) frame->Release();
+	if ( enc ) enc->Release();
+	if ( stream ) stream->Release();
+	return ok;
+}
+
+static SDL_Texture *MakeTexture( const uint32_t *px, int w, int h )
+{
+	SDL_Texture *t = SDL_CreateTexture( g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, w, h );
+	if ( !t ) return nullptr;
+	SDL_UpdateTexture( t, nullptr, px, w * 4 );
+	SDL_SetTextureBlendMode( t, SDL_BLENDMODE_BLEND );
+	return t;
+}
+
+// ---------------------------------------------------------------------------
+// Text (GDI renders, SDL draws)
+// ---------------------------------------------------------------------------
+struct TextTex { SDL_Texture *tex = nullptr; int w = 0, h = 0; Uint32 used = 0; };
+static std::unordered_map<std::string, TextTex> g_text;
+
+static TextTex &Text( const std::string &s, int px, bool bold )
+{
+	std::string key = std::to_string( px ) + ( bold ? "b|" : "r|" ) + s;
+	auto it = g_text.find( key );
+	if ( it != g_text.end() ) { it->second.used = SDL_GetTicks(); return it->second; }
+
+	if ( g_text.size() > 600 )
+	{
+		for ( auto &kv : g_text ) SDL_DestroyTexture( kv.second.tex );
+		g_text.clear();
+	}
+
+	TextTex tt;
+	std::wstring w = Widen( s );
+	HDC dc = CreateCompatibleDC( nullptr );
+	HFONT font = CreateFontW( -px, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS,
+		CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI" );
+	HGDIOBJ old = SelectObject( dc, font );
+	SIZE sz = { 1, px };
+	if ( !w.empty() ) GetTextExtentPoint32W( dc, w.c_str(), ( int )w.size(), &sz );
+	tt.w = std::max<int>( 1, sz.cx + 2 );
+	tt.h = std::max<int>( 1, sz.cy );
+	BITMAPINFO bi = {};
+	bi.bmiHeader.biSize = sizeof( bi.bmiHeader );
+	bi.bmiHeader.biWidth = tt.w;
+	bi.bmiHeader.biHeight = -tt.h;
+	bi.bmiHeader.biPlanes = 1;
+	bi.bmiHeader.biBitCount = 32;
+	void *bits = nullptr;
+	HBITMAP bmp = CreateDIBSection( dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0 );
+	if ( bmp && bits )
+	{
+		HGDIOBJ oldBmp = SelectObject( dc, bmp );
+		memset( bits, 0, ( size_t )tt.w * tt.h * 4 );
+		SetBkMode( dc, TRANSPARENT );
+		SetTextColor( dc, RGB( 255, 255, 255 ) );
+		TextOutW( dc, 1, 0, w.c_str(), ( int )w.size() );
+		GdiFlush();
+		uint32_t *p = ( uint32_t * )bits;
+		for ( int i = 0; i < tt.w * tt.h; ++i )
+		{
+			uint32_t c = p[ i ];
+			uint32_t a = std::max( std::max( ( c >> 16 ) & 0xFF, ( c >> 8 ) & 0xFF ), c & 0xFF );
+			p[ i ] = ( a << 24 ) | 0xFFFFFF;
+		}
+		tt.tex = MakeTexture( p, tt.w, tt.h );
+		SelectObject( dc, oldBmp );
+		DeleteObject( bmp );
+	}
+	SelectObject( dc, old );
+	DeleteObject( font );
+	DeleteDC( dc );
+	tt.used = SDL_GetTicks();
+	return g_text[ key ] = tt;
+}
+
+// Draws text; returns its width. align: 0 left, 1 centre, 2 right (relative to x). maxW clips.
+static int UIText( const std::string &s, int x, int y, int px, bool bold, SDL_Color c, int align = 0, int maxW = 0 )
+{
+	if ( s.empty() ) return 0;
+	TextTex &t = Text( s, px, bold );
+	if ( !t.tex ) return 0;
+	int w = t.w;
+	if ( maxW > 0 && w > maxW ) w = maxW;
+	if ( align == 1 ) x -= w / 2;
+	else if ( align == 2 ) x -= w;
+	SDL_SetTextureColorMod( t.tex, c.r, c.g, c.b );
+	SDL_SetTextureAlphaMod( t.tex, c.a );
+	SDL_Rect src = { 0, 0, w, t.h };
+	SDL_Rect dst = { x, y, w, t.h };
+	SDL_RenderCopy( g_ren, t.tex, &src, &dst );
+	return w;
+}
+
+static int TextWidth( const std::string &s, int px, bool bold ) { return s.empty() ? 0 : Text( s, px, bold ).w; }
+
+// ---------------------------------------------------------------------------
+// Shapes
+// ---------------------------------------------------------------------------
+static void Fill( int x, int y, int w, int h, SDL_Color c )
+{
+	SDL_SetRenderDrawColor( g_ren, c.r, c.g, c.b, c.a );
+	SDL_Rect r = { x, y, w, h };
+	SDL_RenderFillRect( g_ren, &r );
+}
+
+static void FillArc( float cx, float cy, float r0, float r1, float a0, float a1, SDL_Color c, SDL_Color cOuter )
+{
+	const int seg = 32;
+	SDL_Vertex v[ ( seg + 1 ) * 2 ];
+	int idx[ seg * 6 ];
+	for ( int i = 0; i <= seg; ++i )
+	{
+		float a = ( a0 + ( a1 - a0 ) * i / seg ) * 3.14159265f / 180.0f;
+		float ca = cosf( a ), sa = sinf( a );
+		v[ i * 2 ] = { { cx + ca * r0, cy + sa * r0 }, c, { 0, 0 } };
+		v[ i * 2 + 1 ] = { { cx + ca * r1, cy + sa * r1 }, cOuter, { 0, 0 } };
+	}
+	for ( int i = 0; i < seg; ++i )
+	{
+		int b = i * 2;
+		int *q = idx + i * 6;
+		q[ 0 ] = b; q[ 1 ] = b + 1; q[ 2 ] = b + 2;
+		q[ 3 ] = b + 1; q[ 4 ] = b + 3; q[ 5 ] = b + 2;
+	}
+	SDL_RenderGeometry( g_ren, nullptr, v, ( seg + 1 ) * 2, idx, seg * 6 );
+}
+
+static void FillRound( int x, int y, int w, int h, int r, SDL_Color c )
+{
+	r = std::min( r, std::min( w, h ) / 2 );
+	Fill( x + r, y, w - 2 * r, h, c );
+	Fill( x, y + r, r, h - 2 * r, c );
+	Fill( x + w - r, y + r, r, h - 2 * r, c );
+	FillArc( ( float )( x + r ), ( float )( y + r ), 0, ( float )r, 180, 270, c, c );
+	FillArc( ( float )( x + w - r ), ( float )( y + r ), 0, ( float )r, 270, 360, c, c );
+	FillArc( ( float )( x + r ), ( float )( y + h - r ), 0, ( float )r, 90, 180, c, c );
+	FillArc( ( float )( x + w - r ), ( float )( y + h - r ), 0, ( float )r, 0, 90, c, c );
+}
+
+static void FillQuad( const SDL_FPoint p[ 4 ], SDL_Color c )
+{
+	SDL_Vertex v[ 4 ];
+	for ( int i = 0; i < 4; ++i ) v[ i ] = { p[ i ], c, { 0, 0 } };
+	int idx[ 6 ] = { 0, 1, 2, 0, 2, 3 };
+	SDL_RenderGeometry( g_ren, nullptr, v, 4, idx, 6 );
+}
+
+static SDL_Color Rgba( int r, int g, int b, int a = 255 ) { return { ( Uint8 )r, ( Uint8 )g, ( Uint8 )b, ( Uint8 )a }; }
+
+// ---------------------------------------------------------------------------
+// UI
+// ---------------------------------------------------------------------------
+static const SDL_Color kBg = Rgba( 18, 20, 26 );
+static const SDL_Color kCard = Rgba( 30, 33, 42 );
+static const SDL_Color kCardHi = Rgba( 38, 42, 54 );
+static const SDL_Color kText = Rgba( 236, 238, 244 );
+static const SDL_Color kMuted = Rgba( 150, 156, 172 );
+static const SDL_Color kAccent = Rgba( 92, 200, 120 );
+static const SDL_Color kWarn = Rgba( 240, 120, 100 );
+
+static const int kCardW = 400;
+static const int kCardH = 590;
+static const int kImgW = 368;
+static const int kImgH = 276;
+static const int kHeaderH = 92;
+
+enum PicKind { PIC_X360, PIC_PS4, PIC_PS5, PIC_COUNT };
+static SDL_Texture *g_pics[ PIC_COUNT ] = {};
+
+struct Swatch { const char *name; int r, g, b; };
+static const Swatch kSwatches[] = {
+	{ "Red", 255, 0, 0 }, { "Orange", 255, 100, 0 }, { "Yellow", 255, 210, 0 }, { "Green", 0, 255, 40 },
+	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
+};
+
+enum HitKind { HIT_SWATCH, HIT_SLIDER, HIT_DEFAULT, HIT_RUMBLE };
+struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; };
+static std::vector<Hit> g_hits;
+static int g_scroll = 0;
+static int g_contentH = 0;
+static int g_mouseX = -1, g_mouseY = -1;
+static bool g_dragging = false;
+static Hit g_drag;
+
+static Pad *FindPad( const std::string &id )
+{
+	for ( auto &p : g_hub.pads ) if ( p.id == id ) return &p;
+	return nullptr;
+}
+
+static bool Inside( const SDL_Rect &r, int x, int y ) { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
+static bool Hover( const SDL_Rect &r ) { return Inside( r, g_mouseX, g_mouseY ); }
+
+static PicKind PicFor( int type )
+{
+	if ( type == PADTYPE_PS5 ) return PIC_PS5;
+	if ( type == PADTYPE_PS4 || type == PADTYPE_PS3 ) return PIC_PS4;
+	return PIC_X360;
+}
+
+// Lit quadrant of the Xbox 360 ring of light: slot 1 top-left, 2 top-right, 3 bottom-left, 4 bottom-right.
+static void DrawRing( float cx, float cy, float r0, float r1, int slot, SDL_Color unlit )
+{
+	static const float starts[ 4 ] = { 180, 270, 90, 0 }; // screen angles, y down
+	float g = ( r1 - r0 ) * 0.9f;
+	for ( int q = 0; q < 4; ++q )
+	{
+		float a0 = starts[ q ] + 7, a1 = starts[ q ] + 83;
+		if ( q == slot )
+		{
+			FillArc( cx, cy, r1, r1 + g, a0 - 4, a1 + 4, Rgba( 120, 255, 120, 110 ), Rgba( 120, 255, 120, 0 ) );
+			FillArc( cx, cy, r0 - g * 0.7f, r0, a0 - 4, a1 + 4, Rgba( 120, 255, 120, 0 ), Rgba( 120, 255, 120, 110 ) );
+			FillArc( cx, cy, r0, r1, a0, a1, Rgba( 150, 255, 140 ), Rgba( 90, 230, 90 ) );
+		}
+		else
+			FillArc( cx, cy, r0, r1, a0, a1, unlit, unlit );
+	}
+}
+
+static void DrawXboxRing( int ix, int iy, float sx, float sy, int slot )
+{
+	DrawRing( ix + 573 * sx, iy + 277 * sy, 50 * sx, 61 * sx, slot, Rgba( 70, 74, 80, 200 ) );
+}
+
+static void DrawLightBar( const Pad &p, int ix, int iy, float sx, float sy )
+{
+	if ( !p.ledSet ) return;
+	SDL_Color c = Rgba( p.led[ 0 ], p.led[ 1 ], p.led[ 2 ] );
+	SDL_Color glow = Rgba( p.led[ 0 ], p.led[ 1 ], p.led[ 2 ], 90 );
+	auto P = [ & ]( float x, float y ) { return SDL_FPoint{ ix + x * sx, iy + y * sy }; };
+	if ( p.type == PADTYPE_PS5 )
+	{
+		// light strips down both sides of the touchpad
+		SDL_FPoint l[ 4 ] = { P( 362, 140 ), P( 374, 140 ), P( 396, 312 ), P( 384, 312 ) };
+		SDL_FPoint r[ 4 ] = { P( 778, 140 ), P( 790, 140 ), P( 768, 312 ), P( 756, 312 ) };
+		SDL_FPoint lg[ 4 ] = { P( 352, 132 ), P( 384, 132 ), P( 406, 320 ), P( 374, 320 ) };
+		SDL_FPoint rg[ 4 ] = { P( 768, 132 ), P( 800, 132 ), P( 778, 320 ), P( 746, 320 ) };
+		FillQuad( lg, glow );
+		FillQuad( rg, glow );
+		FillQuad( l, c );
+		FillQuad( r, c );
+	}
+	else
+	{
+		// PS4: light strip in the slot at the top of the touchpad
+		int x0 = ( int )( ix + 456 * sx ), y0 = ( int )( iy + 151 * sy ), w = ( int )( 238 * sx ), h = std::max( 3, ( int )( 16 * sy ) );
+		FillRound( x0 - 4, y0 - 4, w + 8, h + 8, h, glow );
+		FillRound( x0, y0, w, h, h / 2, c );
+	}
+}
+
+static void DrawCard( Pad &p, int x, int y, Uint32 now )
+{
+	bool flash = p.lastPress && now - p.lastPress < 250;
+	bool menu = g_hub.IsMenuPad( p );
+	FillRound( x - 2, y - 2, kCardW + 4, kCardH + 4, 14, flash ? kAccent : ( menu ? Rgba( 230, 190, 70 ) : kBg ) );
+	FillRound( x, y, kCardW, kCardH, 12, kCard );
+
+	// picture
+	int ix = x + ( kCardW - kImgW ) / 2, iy = y + 12;
+	SDL_Texture *pic = g_pics[ PicFor( p.type ) ];
+	if ( pic )
+	{
+		SDL_Rect dst = { ix, iy, kImgW, kImgH };
+		bool other = p.type != PADTYPE_XBOX360 && p.type != PADTYPE_PS4 && p.type != PADTYPE_PS5;
+		SDL_SetTextureAlphaMod( pic, other ? 110 : 255 );
+		SDL_RenderCopy( g_ren, pic, nullptr, &dst );
+		SDL_SetTextureAlphaMod( pic, 255 );
+	}
+	float sx = kImgW / 1152.0f, sy = kImgH / 864.0f;
+	if ( p.type == PADTYPE_XBOX360 ) DrawXboxRing( ix, iy, sx, sy, p.playerIndex );
+	if ( p.type == PADTYPE_PS4 || p.type == PADTYPE_PS5 ) DrawLightBar( p, ix, iy, sx, sy );
+
+	// heading
+	int ty = iy + kImgH + 4;
+	const HubClient *who = nullptr;
+	const Json *lobby = g_hub.LobbyFor( p, &who );
+	std::string badge;
+	if ( lobby && lobby->has( "player" ) ) badge = "Player " + lobby->str( "player" );
+	else if ( ( p.type == PADTYPE_XBOX360 || p.type == PADTYPE_XBOXONE ) && p.playerIndex >= 0 && p.playerIndex < 4 )
+		badge = "XInput " + std::to_string( p.playerIndex + 1 );
+	int badgeW = 0;
+	if ( !badge.empty() )
+	{
+		badgeW = TextWidth( badge, 15, true ) + 18;
+		FillRound( x + kCardW - 16 - badgeW, ty + 2, badgeW, 26, 13, lobby ? kAccent : Rgba( 70, 76, 92 ) );
+		UIText( badge, x + kCardW - 16 - badgeW / 2, ty + 5, 15, true, lobby ? Rgba( 10, 30, 14 ) : kText, 1 );
+	}
+	UIText( Hub::TypeName( p.type ), x + 16, ty, 21, true, kText, 0, kCardW - 40 - badgeW );
+	ty += 32;
+	std::string sub = p.name;
+	if ( p.power >= 0 && p.power <= 4 ) sub += std::string( "  \xC2\xB7  " ) + ( p.power == 4 ? "wired" : std::string( "battery " ) + Hub::PowerName( p.power ) );
+	UIText( sub, x + 16, ty, 14, false, kMuted, 0, kCardW - 32 );
+	ty += 22;
+
+	// lobby / profile / team
+	std::string info;
+	if ( lobby )
+	{
+		std::string profile = lobby->str( "profile" ), team = lobby->str( "team" );
+		info = profile.empty() ? "In the lobby" : "Profile: " + profile;
+		if ( !team.empty() ) info += "  \xC2\xB7  Team " + team;
+		if ( who && !who->app.empty() ) info += "  \xC2\xB7  " + who->app;
+	}
+	else info = "Not in a game lobby";
+	UIText( info, x + 16, ty, 15, lobby != nullptr, lobby ? kText : kMuted, 0, kCardW - 32 );
+	ty += 22;
+	if ( menu ) UIText( "Controls the menus", x + 16, ty, 15, true, Rgba( 240, 200, 90 ) );
+	ty += 26;
+
+	// controls
+	if ( p.hasLed )
+	{
+		UIText( "Light bar", x + 16, ty, 14, true, kMuted );
+		SDL_Rect def = { x + kCardW - 16 - 74, ty - 3, 74, 22 };
+		FillRound( def.x, def.y, def.w, def.h, 11, Hover( def ) ? kCardHi : Rgba( 44, 48, 60 ) );
+		UIText( "Default", def.x + def.w / 2, def.y + 2, 13, false, kText, 1 );
+		g_hits.push_back( { def, HIT_DEFAULT, p.id, 0 } );
+		ty += 24;
+		int sw = 30, gap = ( kCardW - 32 - sw * 9 ) / 8;
+		for ( int i = 0; i < 9; ++i )
+		{
+			SDL_Rect r = { x + 16 + i * ( sw + gap ), ty, sw, sw };
+			const Swatch &s = kSwatches[ i ];
+			bool sel = p.ledSet && p.led[ 0 ] == s.r && p.led[ 1 ] == s.g && p.led[ 2 ] == s.b;
+			if ( sel || Hover( r ) ) FillRound( r.x - 3, r.y - 3, r.w + 6, r.h + 6, 9, sel ? kText : Rgba( 110, 116, 130 ) );
+			FillRound( r.x, r.y, r.w, r.h, 7, Rgba( s.r, s.g, s.b ) );
+			g_hits.push_back( { r, HIT_SWATCH, p.id, i } );
+		}
+		ty += sw + 12;
+		static const char *names[ 3 ] = { "R", "G", "B" };
+		for ( int ch = 0; ch < 3; ++ch )
+		{
+			int v = p.ledSet ? p.led[ ch ] : 0;
+			SDL_Color chc = ch == 0 ? Rgba( 255, 80, 80 ) : ch == 1 ? Rgba( 80, 230, 100 ) : Rgba( 90, 140, 255 );
+			UIText( names[ ch ], x + 16, ty - 3, 14, true, chc );
+			SDL_Rect track = { x + 40, ty + 3, kCardW - 40 - 64, 8 };
+			FillRound( track.x, track.y, track.w, track.h, 4, Rgba( 50, 54, 66 ) );
+			FillRound( track.x, track.y, std::max( 8, track.w * v / 255 ), track.h, 4, chc );
+			int kx = track.x + track.w * v / 255;
+			FillArc( ( float )kx, ( float )( track.y + 4 ), 0, 8, 0, 360, kText, kText );
+			UIText( p.ledSet ? std::to_string( v ) : "-", x + kCardW - 16, ty - 3, 14, false, kMuted, 2 );
+			SDL_Rect hit = { track.x - 8, ty - 6, track.w + 16, 22 };
+			g_hits.push_back( { hit, HIT_SLIDER, p.id, ch } );
+			ty += 24;
+		}
+	}
+	else if ( p.type == PADTYPE_XBOX360 )
+	{
+		static const char *quad[ 4 ] = { "top left", "top right", "bottom left", "bottom right" };
+		if ( p.playerIndex >= 0 && p.playerIndex < 4 )
+		{
+			DrawRing( ( float )( x + kCardW - 48 ), ( float )( ty + 34 ), 20, 28, p.playerIndex, Rgba( 58, 62, 74 ) );
+			UIText( std::to_string( p.playerIndex + 1 ), x + kCardW - 48, ty + 21, 20, true, kText, 1 );
+			UIText( "Ring light: quadrant " + std::to_string( p.playerIndex + 1 ) + " (" + quad[ p.playerIndex ] + ")", x + 16, ty, 15, true, kText );
+			ty += 24;
+			UIText( "Windows lights this from the pad's XInput slot,", x + 16, ty, 14, false, kMuted );
+			UIText( "so the hub mirrors it here.", x + 16, ty + 20, 14, false, kMuted );
+		}
+		else
+			UIText( "Ring light: slot unknown (not using the Xbox driver?)", x + 16, ty, 14, false, kMuted );
+	}
+	else
+		UIText( "This pad has no light the hub can change.", x + 16, ty, 14, false, kMuted );
+
+	// rumble / identify
+	SDL_Rect rb = { x + 16, y + kCardH - 40, 110, 28 };
+	FillRound( rb.x, rb.y, rb.w, rb.h, 14, Hover( rb ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Rumble", rb.x + rb.w / 2, rb.y + 4, 14, true, kText, 1 );
+	g_hits.push_back( { rb, HIT_RUMBLE, p.id, 0 } );
+	UIText( "Press a button to find it", x + kCardW - 16, y + kCardH - 35, 13, false, kMuted, 2 );
+}
+
+static void DrawHeader( int winW )
+{
+	Fill( 0, 0, winW, kHeaderH, Rgba( 24, 27, 35 ) );
+	UIText( "Pad Hub", 24, 14, 28, true, kText );
+	std::string sub;
+	SDL_Color subc = kMuted;
+	if ( !g_hub.listening ) { sub = g_hub.listenError; subc = kWarn; }
+	else
+	{
+		std::vector<std::string> apps = g_hub.AppNames();
+		sub = "Games connect on port " + std::to_string( g_hub.port ) + "  \xC2\xB7  ";
+		if ( apps.empty() ) sub += "No games connected";
+		else
+		{
+			sub += "Connected: ";
+			for ( size_t i = 0; i < apps.size(); ++i ) sub += ( i ? ", " : "" ) + apps[ i ];
+		}
+	}
+	UIText( sub, 26, 54, 15, false, subc, 0, winW / 2 );
+
+	// right side: menu owner and team scores
+	int rx = winW - 24;
+	const Json &sc = g_hub.Scores();
+	if ( const Json *teams = sc.get( "teams" ) )
+	{
+		for ( int i = ( int )teams->a.size() - 1; i >= 0; --i )
+		{
+			const Json &t = teams->a[ i ];
+			std::string name = t.str( "name", "Team" ), score = t.str( "score", "0" );
+			int w = std::max( TextWidth( name, 13, false ), TextWidth( score, 24, true ) ) + 28;
+			rx -= w;
+			SDL_Color tc = kCardHi;
+			if ( const Json *col = t.get( "color" ) )
+				if ( col->isArr() && col->a.size() >= 3 ) tc = Rgba( ( int )col->a[ 0 ].n, ( int )col->a[ 1 ].n, ( int )col->a[ 2 ].n, 90 );
+			FillRound( rx, 14, w, 64, 10, tc );
+			UIText( name, rx + w / 2, 20, 13, false, kMuted, 1 );
+			UIText( score, rx + w / 2, 38, 24, true, kText, 1 );
+			rx -= 10;
+		}
+	}
+	std::string menu = g_hub.MenuLabel();
+	if ( !menu.empty() )
+	{
+		std::string label = "Menu: " + menu;
+		int w = TextWidth( label, 15, true ) + 28;
+		rx -= w;
+		FillRound( rx, 30, w, 32, 16, Rgba( 70, 60, 24 ) );
+		UIText( label, rx + w / 2, 36, 15, true, Rgba( 245, 205, 95 ), 1 );
+	}
+}
+
+static void Draw( Uint32 now )
+{
+	int winW, winH;
+	SDL_GetRendererOutputSize( g_ren, &winW, &winH );
+	g_hits.clear();
+	SDL_SetRenderDrawBlendMode( g_ren, SDL_BLENDMODE_BLEND );
+	SDL_SetRenderDrawColor( g_ren, kBg.r, kBg.g, kBg.b, 255 );
+	SDL_RenderClear( g_ren );
+
+	int cols = std::max( 1, ( winW - 24 ) / ( kCardW + 24 ) );
+	int n = ( int )g_hub.pads.size();
+	int rows = ( n + cols - 1 ) / cols;
+	g_contentH = rows * ( kCardH + 24 ) + 24;
+	int viewH = winH - kHeaderH;
+	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
+	int gridW = cols * kCardW + ( cols - 1 ) * 24;
+	int x0 = std::max( 24, ( winW - gridW ) / 2 );
+
+	SDL_Rect clip = { 0, kHeaderH, winW, viewH };
+	SDL_RenderSetClipRect( g_ren, &clip );
+	if ( n == 0 )
+	{
+		UIText( "No controllers connected", winW / 2, kHeaderH + 120, 24, true, kText, 1 );
+		UIText( "Plug a pad in or pair it over Bluetooth. Xbox 360, PS4 and PS5 pads show their lights here.", winW / 2, kHeaderH + 160, 15, false, kMuted, 1 );
+	}
+	for ( int i = 0; i < n; ++i )
+	{
+		int cx = x0 + ( i % cols ) * ( kCardW + 24 );
+		int cy = kHeaderH + 24 + ( i / cols ) * ( kCardH + 24 ) - g_scroll;
+		if ( cy > winH || cy + kCardH < kHeaderH ) continue;
+		DrawCard( g_hub.pads[ i ], cx, cy, now );
+	}
+	// hits under the header are not clickable
+	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
+	SDL_RenderSetClipRect( g_ren, nullptr );
+	DrawHeader( winW );
+}
+
+static void SliderTo( const Hit &h, int mx, bool remember )
+{
+	Pad *p = FindPad( h.pad );
+	if ( !p ) return;
+	int trackX = h.r.x + 8, trackW = h.r.w - 16;
+	int v = std::clamp( ( mx - trackX ) * 255 / std::max( 1, trackW ), 0, 255 );
+	int rgb[ 3 ] = { p->led[ 0 ], p->led[ 1 ], p->led[ 2 ] };
+	if ( !p->ledSet ) rgb[ 0 ] = rgb[ 1 ] = rgb[ 2 ] = 0;
+	rgb[ h.arg ] = v;
+	g_hub.SetPadLed( *p, rgb[ 0 ], rgb[ 1 ], rgb[ 2 ], remember );
+}
+
+static void OnMouseDown( int mx, int my )
+{
+	for ( auto &h : g_hits )
+	{
+		if ( !Inside( h.r, mx, my ) ) continue;
+		Pad *p = FindPad( h.pad );
+		if ( !p ) return;
+		switch ( h.kind )
+		{
+		case HIT_SWATCH: g_hub.SetPadLed( *p, kSwatches[ h.arg ].r, kSwatches[ h.arg ].g, kSwatches[ h.arg ].b, true ); break;
+		case HIT_DEFAULT: g_hub.ClearPadLed( *p ); break;
+		case HIT_RUMBLE: g_hub.Rumble( *p ); break;
+		case HIT_SLIDER: g_dragging = true; g_drag = h; SliderTo( h, mx, false ); break;
+		}
+		return;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Tray icon, single instance, start with Windows
+// ---------------------------------------------------------------------------
+static const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static bool StartupEnabled()
+{
+	HKEY k;
+	if ( RegOpenKeyExW( HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k ) != ERROR_SUCCESS ) return false;
+	bool on = RegQueryValueExW( k, L"PadHub", nullptr, nullptr, nullptr, nullptr ) == ERROR_SUCCESS;
+	RegCloseKey( k );
+	return on;
+}
+
+static void SetStartup( bool on )
+{
+	HKEY k;
+	if ( RegOpenKeyExW( HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &k ) != ERROR_SUCCESS ) return;
+	if ( on )
+	{
+		wchar_t exe[ MAX_PATH ];
+		GetModuleFileNameW( NULL, exe, MAX_PATH );
+		std::wstring cmd = L"\"" + std::wstring( exe ) + L"\" --background";
+		RegSetValueExW( k, L"PadHub", 0, REG_SZ, ( const BYTE * )cmd.c_str(), ( DWORD )( ( cmd.size() + 1 ) * sizeof( wchar_t ) ) );
+	}
+	else RegDeleteValueW( k, L"PadHub" );
+	RegCloseKey( k );
+}
+
+static void AddTrayIcon()
+{
+	NOTIFYICONDATAW nid = {};
+	nid.cbSize = sizeof( nid );
+	nid.hWnd = g_msgWnd;
+	nid.uID = 1;
+	nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+	nid.uCallbackMessage = WM_TRAY;
+	nid.hIcon = g_trayIcon ? g_trayIcon : LoadIcon( nullptr, IDI_APPLICATION );
+	wcscpy_s( nid.szTip, L"Pad Hub" );
+	Shell_NotifyIconW( NIM_ADD, &nid );
+}
+
+static void RemoveTrayIcon()
+{
+	NOTIFYICONDATAW nid = {};
+	nid.cbSize = sizeof( nid );
+	nid.hWnd = g_msgWnd;
+	nid.uID = 1;
+	Shell_NotifyIconW( NIM_DELETE, &nid );
+}
+
+static void UpdateTrayTip()
+{
+	NOTIFYICONDATAW nid = {};
+	nid.cbSize = sizeof( nid );
+	nid.hWnd = g_msgWnd;
+	nid.uID = 1;
+	nid.uFlags = NIF_TIP;
+	_snwprintf_s( nid.szTip, _TRUNCATE, L"Pad Hub: %d controller%s, %d game%s", ( int )g_hub.pads.size(), g_hub.pads.size() == 1 ? L"" : L"s",
+		( int )g_hub.AppNames().size(), g_hub.AppNames().size() == 1 ? L"" : L"s" );
+	Shell_NotifyIconW( NIM_MODIFY, &nid );
+}
+
+static LRESULT CALLBACK MsgWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+{
+	if ( msg == WM_TRAY )
+	{
+		UINT ev = LOWORD( lp );
+		if ( ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK ) g_wantShow = true;
+		else if ( ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU )
+		{
+			HMENU m = CreatePopupMenu();
+			AppendMenuW( m, MF_STRING, IDM_OPEN, L"Open Pad Hub" );
+			AppendMenuW( m, MF_SEPARATOR, 0, nullptr );
+			AppendMenuW( m, MF_STRING | ( StartupEnabled() ? MF_CHECKED : 0 ), IDM_STARTUP, L"Start with Windows" );
+			AppendMenuW( m, MF_STRING | ( g_hub.Setting( "keep_led", "1" ) == "1" ? MF_CHECKED : 0 ), IDM_KEEPLED, L"Keep light bar colours if a game resets them" );
+			AppendMenuW( m, MF_SEPARATOR, 0, nullptr );
+			AppendMenuW( m, MF_STRING, IDM_QUIT, L"Quit" );
+			SetMenuDefaultItem( m, IDM_OPEN, FALSE );
+			POINT pt;
+			GetCursorPos( &pt );
+			SetForegroundWindow( hwnd );
+			int cmd = TrackPopupMenu( m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr );
+			PostMessage( hwnd, WM_NULL, 0, 0 );
+			DestroyMenu( m );
+			if ( cmd == IDM_OPEN ) g_wantShow = true;
+			else if ( cmd == IDM_STARTUP ) SetStartup( !StartupEnabled() );
+			else if ( cmd == IDM_KEEPLED ) g_hub.SetSetting( "keep_led", g_hub.Setting( "keep_led", "1" ) == "1" ? "0" : "1" );
+			else if ( cmd == IDM_QUIT ) g_running = false;
+		}
+		return 0;
+	}
+	if ( msg == WM_SHOWHUB ) { g_wantShow = true; return 0; }
+	if ( msg == WM_QUERYENDSESSION ) return TRUE;
+	if ( msg == WM_ENDSESSION ) { if ( wp ) g_running = false; return 0; }
+	if ( g_taskbarCreated && msg == g_taskbarCreated ) { AddTrayIcon(); return 0; }
+	return DefWindowProcW( hwnd, msg, wp, lp );
+}
+
+static HICON MakeIcon( const Image &img )
+{
+	BITMAPV5HEADER bi = {};
+	bi.bV5Size = sizeof( bi );
+	bi.bV5Width = img.w;
+	bi.bV5Height = -img.h;
+	bi.bV5Planes = 1;
+	bi.bV5BitCount = 32;
+	bi.bV5Compression = BI_BITFIELDS;
+	bi.bV5RedMask = 0x00FF0000; bi.bV5GreenMask = 0x0000FF00; bi.bV5BlueMask = 0x000000FF; bi.bV5AlphaMask = 0xFF000000;
+	void *bits = nullptr;
+	HDC dc = GetDC( nullptr );
+	HBITMAP color = CreateDIBSection( dc, ( BITMAPINFO * )&bi, DIB_RGB_COLORS, &bits, nullptr, 0 );
+	ReleaseDC( nullptr, dc );
+	if ( !color ) return nullptr;
+	memcpy( bits, img.px.data(), img.px.size() * 4 );
+	HBITMAP mask = CreateBitmap( img.w, img.h, 1, 1, nullptr );
+	ICONINFO ii = {};
+	ii.fIcon = TRUE;
+	ii.hbmColor = color;
+	ii.hbmMask = mask;
+	HICON icon = CreateIconIndirect( &ii );
+	DeleteObject( color );
+	DeleteObject( mask );
+	return icon;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+static void ShowHub()
+{
+	SDL_ShowWindow( g_window );
+	SDL_RestoreWindow( g_window );
+	SDL_RaiseWindow( g_window );
+	HWND h = FindWindowW( L"SDL_app", L"Pad Hub" );
+	if ( h ) SetForegroundWindow( h );
+}
+
+int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
+{
+	int argc = 0;
+	wchar_t **argv = CommandLineToArgvW( GetCommandLineW(), &argc );
+	bool background = false, demo = false;
+	std::wstring snapshot;
+	for ( int i = 1; i < argc; ++i )
+	{
+		if ( !wcscmp( argv[ i ], L"--background" ) ) background = true;
+		else if ( !wcscmp( argv[ i ], L"--demo" ) ) demo = true;
+		else if ( !wcscmp( argv[ i ], L"--snapshot" ) && i + 1 < argc ) { snapshot = argv[ ++i ]; demo = true; }
+	}
+
+	// One hub per PC: a second launch just opens the first one's window.
+	HANDLE mutex = nullptr;
+	if ( snapshot.empty() )
+	{
+		mutex = CreateMutexW( nullptr, TRUE, L"Local\\PadHubSingleInstance" );
+		if ( GetLastError() == ERROR_ALREADY_EXISTS )
+		{
+			HWND other = FindWindowW( kMsgClass, nullptr );
+			if ( other && !background ) PostMessageW( other, WM_SHOWHUB, 0, 0 );
+			return 0;
+		}
+	}
+
+	Log( "Pad Hub starting" );
+	CoInitializeEx( nullptr, COINIT_APARTMENTTHREADED );
+	CoCreateInstance( CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS( &g_wic ) );
+
+	char err[ 256 ] = {};
+	if ( !SDLDyn_Load( err, sizeof( err ) ) )
+	{
+		Log( "%s", err );
+		MessageBoxA( nullptr, err, "Pad Hub", MB_ICONERROR );
+		return 1;
+	}
+	Uint8 ver[ 3 ] = {};
+	SDL_GetVersion( ver );
+	Log( "SDL %d.%d.%d", ver[ 0 ], ver[ 1 ], ver[ 2 ] );
+
+	SDL_SetHint( "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1" ); // keep seeing pads while a game has focus
+	SDL_SetHint( "SDL_JOYSTICK_HIDAPI_PS4_RUMBLE", "1" );       // needed for PS4 light bar over Bluetooth
+	SDL_SetHint( "SDL_JOYSTICK_HIDAPI_PS5_RUMBLE", "1" );
+	SDL_SetHint( "SDL_VIDEO_ALLOW_SCREENSAVER", "1" );
+	SDL_SetHint( "SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0" );
+	SDL_SetHint( "SDL_RENDER_SCALE_QUALITY", "1" );
+	SDL_SetHint( "SDL_WINDOWS_DPI_AWARENESS", "unaware" );
+	if ( SDL_Init( SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER ) != 0 )
+	{
+		Log( "SDL_Init failed: %s", SDL_GetError() );
+		MessageBoxA( nullptr, SDL_GetError(), "Pad Hub: SDL failed to start", MB_ICONERROR );
+		return 1;
+	}
+
+	if ( snapshot.empty() && !g_hub.Init( err, sizeof( err ) ) )
+	{
+		MessageBoxA( nullptr, err, "Pad Hub", MB_ICONERROR );
+		return 1;
+	}
+
+	g_window = SDL_CreateWindow( "Pad Hub", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1320, 760,
+		SDL_WINDOW_RESIZABLE | ( background ? SDL_WINDOW_HIDDEN : 0 ) );
+	g_ren = g_window ? SDL_CreateRenderer( g_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC ) : nullptr;
+	if ( !g_ren && g_window ) g_ren = SDL_CreateRenderer( g_window, -1, 0 );
+	if ( !g_ren )
+	{
+		Log( "Window/renderer failed: %s", SDL_GetError() );
+		MessageBoxA( nullptr, SDL_GetError(), "Pad Hub: no window", MB_ICONERROR );
+		return 1;
+	}
+	SDL_SetWindowMinimumSize( g_window, 470, 420 );
+
+	// pictures
+	std::wstring assets = ExeDir() + L"assets\\";
+	const wchar_t *files[ PIC_COUNT ] = { L"xbox360.png", L"ps4.png", L"ps5.png" };
+	for ( int i = 0; i < PIC_COUNT; ++i )
+	{
+		Image img;
+		if ( LoadImageFile( assets + files[ i ], kImgW, kImgH, img ) ) g_pics[ i ] = MakeTexture( img.px.data(), img.w, img.h );
+		else Log( "Missing picture %ls", files[ i ] );
+	}
+	Image iconImg;
+	if ( LoadImageFile( assets + L"ps5.png", 32, 24, iconImg ) )
+	{
+		// pad the 4:3 picture into a square icon
+		Image sq;
+		sq.w = sq.h = 32;
+		sq.px.assign( 32 * 32, 0 );
+		for ( int y = 0; y < 24; ++y )
+			for ( int x = 0; x < 32; ++x ) sq.px[ ( y + 4 ) * 32 + x ] = iconImg.px[ y * 32 + x ];
+		g_trayIcon = MakeIcon( sq );
+		if ( SDL_CreateRGBSurfaceWithFormatFrom && SDL_SetWindowIcon && SDL_FreeSurface )
+		{
+			SDL_Surface *s = SDL_CreateRGBSurfaceWithFormatFrom( sq.px.data(), 32, 32, 32, 32 * 4, SDL_PIXELFORMAT_ARGB8888 );
+			if ( s ) { SDL_SetWindowIcon( g_window, s ); SDL_FreeSurface( s ); }
+		}
+	}
+
+	if ( demo ) g_hub.AddDemoPads();
+
+	if ( !snapshot.empty() )
+	{
+		int w, h;
+		SDL_GetRendererOutputSize( g_ren, &w, &h );
+		for ( int i = 0; i < 2; ++i ) { SDL_Event e; while ( SDL_PollEvent( &e ) ) {} Draw( SDL_GetTicks() + 1000 ); }
+		std::vector<uint32_t> px( ( size_t )w * h );
+		SDL_RenderReadPixels( g_ren, nullptr, SDL_PIXELFORMAT_ARGB8888, px.data(), w * 4 );
+		for ( auto &c : px ) c |= 0xFF000000;
+		bool ok = SavePng( snapshot, px.data(), w, h );
+		SDL_Quit();
+		return ok ? 0 : 2;
+	}
+
+	// tray
+	WNDCLASSW wc = {};
+	wc.lpfnWndProc = MsgWndProc;
+	wc.hInstance = inst;
+	wc.lpszClassName = kMsgClass;
+	RegisterClassW( &wc );
+	g_msgWnd = CreateWindowExW( WS_EX_TOOLWINDOW, kMsgClass, L"Pad Hub", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr );
+	g_taskbarCreated = RegisterWindowMessageW( L"TaskbarCreated" );
+	AddTrayIcon();
+
+	Uint32 lastDraw = 0, lastTip = 0;
+	while ( g_running )
+	{
+		bool visible = ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_SHOWN ) && !( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_HIDDEN );
+		SDL_Event e;
+		int got = SDL_WaitEventTimeout( &e, visible ? 15 : 40 );
+		while ( got )
+		{
+			switch ( e.type )
+			{
+			case SDL_WINDOWEVENT:
+				if ( e.window.event == SDL_WINDOWEVENT_CLOSE ) SDL_HideWindow( g_window ); // keep running in the tray
+				break;
+			case SDL_MOUSEMOTION:
+				g_mouseX = e.motion.x; g_mouseY = e.motion.y;
+				if ( g_dragging ) SliderTo( g_drag, e.motion.x, false );
+				break;
+			case SDL_MOUSEBUTTONDOWN:
+				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( e.button.x, e.button.y );
+				break;
+			case SDL_MOUSEBUTTONUP:
+				if ( e.button.button == SDL_BUTTON_LEFT && g_dragging )
+				{
+					g_dragging = false;
+					SliderTo( g_drag, e.button.x, true );
+				}
+				break;
+			case SDL_MOUSEWHEEL:
+				g_scroll -= e.wheel.y * 60;
+				break;
+			case SDL_CONTROLLERDEVICEADDED: g_hub.OnDeviceAdded( e.cdevice.which ); break;
+			case SDL_CONTROLLERDEVICEREMOVED: g_hub.OnDeviceRemoved( e.cdevice.which ); break;
+			case SDL_CONTROLLERBUTTONDOWN: g_hub.OnButton( e.cbutton.which ); break;
+			case SDL_QUIT: break; // only the tray's Quit ends the hub
+			}
+			got = SDL_PollEvent( &e );
+		}
+
+		Uint32 now = SDL_GetTicks();
+		g_hub.Tick( now );
+		if ( g_wantShow ) { g_wantShow = false; ShowHub(); visible = true; }
+		if ( now - lastTip > 2000 ) { lastTip = now; UpdateTrayTip(); }
+		if ( visible && now - lastDraw >= 16 )
+		{
+			lastDraw = now;
+			Draw( now );
+			SDL_RenderPresent( g_ren );
+		}
+	}
+
+	Log( "Pad Hub quitting" );
+	RemoveTrayIcon();
+	g_hub.Shutdown();
+	for ( auto &kv : g_text ) SDL_DestroyTexture( kv.second.tex );
+	SDL_DestroyRenderer( g_ren );
+	SDL_DestroyWindow( g_window );
+	SDL_Quit();
+	if ( mutex ) CloseHandle( mutex );
+	return 0;
+}
