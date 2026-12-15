@@ -122,9 +122,135 @@ void Hub::SetSetting( const std::string &k, const std::string &v )
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// People
+// ---------------------------------------------------------------------------
+void Hub::LoadPeople()
+{
+	m_peoplePath = m_settingsPath.substr( 0, m_settingsPath.find_last_of( L'\\' ) + 1 ) + L"people.json";
+	FILE *f = _wfopen( m_peoplePath.c_str(), L"rb" );
+	if ( !f ) return;
+	std::string text;
+	char buf[ 4096 ];
+	size_t n;
+	while ( ( n = fread( buf, 1, sizeof( buf ), f ) ) > 0 ) text.append( buf, n );
+	fclose( f );
+	bool ok = false;
+	Json j = Json::parse( text, &ok );
+	if ( !ok ) { Log( "people.json could not be read" ); return; }
+	if ( const Json *list = j.get( "people" ) )
+		for ( auto &pj : list->a )
+		{
+			Person p;
+			p.name = pj.str( "name" );
+			if ( const Json *pr = pj.get( "profiles" ) )
+				for ( auto &kv : pr->o ) if ( kv.second.isStr() ) p.profiles[ kv.first ] = kv.second.s;
+			if ( !p.name.empty() ) people.push_back( p );
+		}
+	if ( const Json *known = j.get( "known_profiles" ) )
+		for ( auto &kv : known->o )
+			for ( auto &nm : kv.second.a ) if ( nm.isStr() ) NoteProfile( kv.first, nm.s );
+}
+
+void Hub::SavePeople()
+{
+	m_peopleDirty = false;
+	if ( m_peoplePath.empty() ) return;
+	Json j = Json::object();
+	Json list = Json::array();
+	for ( auto &p : people )
+	{
+		Json pj = Json::object();
+		pj.set( "name", p.name );
+		Json pr = Json::object();
+		for ( auto &kv : p.profiles ) pr.set( kv.first, kv.second );
+		pj.set( "profiles", pr );
+		list.push( pj );
+	}
+	j.set( "people", list );
+	Json known = Json::object();
+	for ( auto &kv : knownProfiles )
+	{
+		Json a = Json::array();
+		for ( auto &nm : kv.second ) a.push( nm );
+		known.set( kv.first, a );
+	}
+	j.set( "known_profiles", known );
+	FILE *f = _wfopen( m_peoplePath.c_str(), L"wb" );
+	if ( !f ) return;
+	std::string s = j.dump();
+	fwrite( s.data(), 1, s.size(), f );
+	fclose( f );
+	Dirty();
+}
+
+void Hub::NoteProfile( const std::string &app, const std::string &profile )
+{
+	if ( app.empty() || profile.empty() ) return;
+	auto &v = knownProfiles[ app ];
+	for ( auto &nm : v ) if ( _stricmp( nm.c_str(), profile.c_str() ) == 0 ) return;
+	v.push_back( profile );
+	m_peopleDirty = true;
+	Dirty();
+}
+
+int Hub::PersonFor( const std::string &app, const std::string &profile ) const
+{
+	if ( profile.empty() ) return -1;
+	for ( size_t i = 0; i < people.size(); ++i )
+	{
+		auto it = people[ i ].profiles.find( app );
+		if ( it != people[ i ].profiles.end() && _stricmp( it->second.c_str(), profile.c_str() ) == 0 ) return ( int )i;
+	}
+	// not linked for this game: a person of the same name, or linked to the same name in another game
+	for ( size_t i = 0; i < people.size(); ++i )
+		if ( _stricmp( people[ i ].name.c_str(), profile.c_str() ) == 0 && !people[ i ].profiles.count( app ) ) return ( int )i;
+	return -1;
+}
+
+void Hub::AddPerson( const std::string &name )
+{
+	Person p;
+	p.name = name;
+	people.push_back( p );
+	SavePeople();
+}
+
+void Hub::RemovePerson( int i )
+{
+	if ( i < 0 || i >= ( int )people.size() ) return;
+	people.erase( people.begin() + i );
+	SavePeople();
+}
+
+void Hub::RenamePerson( int i, const std::string &name )
+{
+	if ( i < 0 || i >= ( int )people.size() || name.empty() ) return;
+	people[ i ].name = name;
+	SavePeople();
+}
+
+void Hub::LinkProfile( int person, const std::string &app, const std::string &profile )
+{
+	if ( person < 0 || person >= ( int )people.size() ) return;
+	if ( profile.empty() ) people[ person ].profiles.erase( app );
+	else
+	{
+		// one person per profile in a game
+		for ( auto &p : people )
+		{
+			auto it = p.profiles.find( app );
+			if ( it != p.profiles.end() && _stricmp( it->second.c_str(), profile.c_str() ) == 0 ) p.profiles.erase( it );
+		}
+		people[ person ].profiles[ app ] = profile;
+	}
+	SavePeople();
+}
+
 bool Hub::Init( char *err, int errLen )
 {
 	LoadSettings();
+	LoadPeople();
 	port = atoi( Setting( "port", "0" ).c_str() );
 	if ( port <= 0 || port > 65535 ) port = PADHUB_DEFAULT_PORT;
 
@@ -294,6 +420,13 @@ void Hub::AddDemoPads()
 	m_scores.set( "teams", teams );
 	m_menu = Json::object();
 	m_menu.set( "player", 1 );
+
+	knownProfiles[ "GoldenEye: Source" ] = { "Bond", "Natalya", "Trevelyan" };
+	knownProfiles[ "Micro Machines V3" ] = { "ANTHONY", "NAT" };
+	Person a; a.name = "Anthony"; a.profiles[ "GoldenEye: Source" ] = "Bond"; a.profiles[ "Micro Machines V3" ] = "ANTHONY";
+	Person b; b.name = "Nat"; b.profiles[ "GoldenEye: Source" ] = "Natalya";
+	people.push_back( a );
+	people.push_back( b );
 }
 
 void Hub::SetPadLed( Pad &pad, int r, int g, int b, bool remember )
@@ -472,6 +605,8 @@ Json Hub::PadJson( const Pad &p ) const
 	{
 		Json l = *e;
 		l.set( "app", who ? who->app : "" );
+		int person = who ? PersonFor( who->app, e->str( "profile" ) ) : -1;
+		l.set( "person", person >= 0 ? Json( people[ person ].name ) : Json() );
 		j.set( "lobby", l );
 	}
 	else j.set( "lobby", Json() );
@@ -495,6 +630,8 @@ Json Hub::StateJson() const
 		l.set( "pad", p ? Json( p->id ) : Json() );
 		const HubClient *c = ClientById( e.client );
 		l.set( "app", c ? c->app : "" );
+		int person = c ? PersonFor( c->app, e.entry.str( "profile" ) ) : -1;
+		l.set( "person", person >= 0 ? Json( people[ person ].name ) : Json() );
 		lobby.push( l );
 	}
 	s.set( "lobby", lobby );
@@ -512,6 +649,18 @@ Json Hub::StateJson() const
 		menu.set( "app", c ? c->app : "" );
 	}
 	s.set( "menu", menu );
+
+	Json pl = Json::array();
+	for ( auto &p : people )
+	{
+		Json pj = Json::object();
+		pj.set( "name", p.name );
+		Json pr = Json::object();
+		for ( auto &kv : p.profiles ) pr.set( kv.first, kv.second );
+		pj.set( "profiles", pr );
+		pl.push( pj );
+	}
+	s.set( "people", pl );
 
 	Json values = Json::object();
 	for ( auto &kv : m_values ) values.set( kv.first, kv.second.second );
@@ -570,6 +719,13 @@ void Hub::Handle( HubClient &c, const std::string &line )
 		Send( c, StateJson() );
 		Dirty();
 	}
+	else if ( cmd == "profiles" ) // the app's saved profile names, offered on the People page
+	{
+		if ( const Json *names = m.get( "names" ) )
+		{
+			for ( auto &nm : names->a ) if ( nm.isStr() ) NoteProfile( c.app, nm.s );
+		}
+	}
 	else if ( cmd == "get" )
 	{
 		Send( c, StateJson() );
@@ -579,7 +735,7 @@ void Hub::Handle( HubClient &c, const std::string &line )
 		m_lobby.erase( std::remove_if( m_lobby.begin(), m_lobby.end(), [ & ]( const LobbyEntry &e ) { return e.client == c.id; } ), m_lobby.end() );
 		if ( const Json *list = m.get( "pads" ) )
 			for ( auto &e : list->a )
-				if ( e.isObj() ) { LobbyEntry le; le.client = c.id; le.entry = e; m_lobby.push_back( le ); }
+				if ( e.isObj() ) { LobbyEntry le; le.client = c.id; le.entry = e; m_lobby.push_back( le ); NoteProfile( c.app, e.str( "profile" ) ); }
 		ApplyPlayerLeds();
 		Dirty();
 	}
@@ -592,6 +748,7 @@ void Hub::Handle( HubClient &c, const std::string &line )
 		for ( auto &le : m_lobby )
 			if ( le.client == c.id && player >= 0 && ( int )le.entry.num( "player", -2 ) == player ) { le.entry = e; replaced = true; }
 		if ( !replaced ) { LobbyEntry le; le.client = c.id; le.entry = e; m_lobby.push_back( le ); }
+		NoteProfile( c.app, e.str( "profile" ) );
 		ApplyPlayerLeds();
 		Dirty();
 	}
@@ -751,6 +908,8 @@ void Hub::Tick( Uint32 now )
 		if ( m_clients[ i ].dead ) { DropClient( m_clients[ i ] ); m_clients.erase( m_clients.begin() + i ); }
 		else ++i;
 	}
+
+	if ( m_peopleDirty ) SavePeople();
 
 	// broadcast state changes
 	if ( m_dirty )

@@ -34,6 +34,8 @@ union SDL_Event
 	struct { Uint32 type, timestamp, windowID, which, state; Sint32 x, y, xrel, yrel; } motion;
 	struct { Uint32 type, timestamp, windowID, which; Uint8 button, state, clicks, pad; Sint32 x, y; } button;
 	struct { Uint32 type, timestamp, windowID, which; Sint32 x, y; Uint32 direction; float preciseX, preciseY; Sint32 mouseX, mouseY; } wheel;
+	struct { Uint32 type, timestamp, windowID; Uint8 state, repeat, p2, p3; Sint32 scancode, sym; Uint16 mod; Uint32 unused; } key;
+	struct { Uint32 type, timestamp, windowID; char text[ 32 ]; } text;
 	struct { Uint32 type, timestamp; Sint32 which; } cdevice;
 	struct { Uint32 type, timestamp; Sint32 which; Uint8 button, state, p1, p2; } cbutton;
 	struct { Uint32 type, timestamp; Sint32 which; Uint8 axis, p1, p2, p3; Sint16 value; Uint16 p4; } caxis;
@@ -44,7 +46,7 @@ enum
 {
 	SDL_INIT_VIDEO = 0x20, SDL_INIT_JOYSTICK = 0x200, SDL_INIT_GAMECONTROLLER = 0x2000, SDL_INIT_EVENTS = 0x4000,
 
-	SDL_QUIT = 0x100, SDL_WINDOWEVENT = 0x200,
+	SDL_QUIT = 0x100, SDL_WINDOWEVENT = 0x200, SDL_KEYDOWN = 0x300, SDL_TEXTINPUT = 0x303,
 	SDL_MOUSEMOTION = 0x400, SDL_MOUSEBUTTONDOWN = 0x401, SDL_MOUSEBUTTONUP = 0x402, SDL_MOUSEWHEEL = 0x403,
 	SDL_CONTROLLERAXISMOTION = 0x650, SDL_CONTROLLERBUTTONDOWN = 0x651, SDL_CONTROLLERBUTTONUP = 0x652,
 	SDL_CONTROLLERDEVICEADDED = 0x653, SDL_CONTROLLERDEVICEREMOVED = 0x654, SDL_CONTROLLERDEVICEREMAPPED = 0x655,
@@ -130,7 +132,9 @@ enum
 	X( SDL_GameControllerPath, const char *, ( SDL_GameController * ), 0 ) \
 	X( SDL_GameControllerHasLED, SDL_bool, ( SDL_GameController * ), 1 ) \
 	X( SDL_GameControllerSetLED, int, ( SDL_GameController *, Uint8, Uint8, Uint8 ), 1 ) \
-	X( SDL_GameControllerRumble, int, ( SDL_GameController *, Uint16, Uint16, Uint32 ), 1 )
+	X( SDL_GameControllerRumble, int, ( SDL_GameController *, Uint16, Uint16, Uint32 ), 1 ) \
+	X( SDL_StartTextInput, void, ( void ), 1 ) \
+	X( SDL_StopTextInput, void, ( void ), 1 )
 
 #define PADHUB_SDL_DECL( name, ret, args, req ) typedef ret ( __cdecl *name##_fn ) args; extern name##_fn name;
 PADHUB_SDL_FUNCS( PADHUB_SDL_DECL )

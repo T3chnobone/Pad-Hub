@@ -133,6 +133,7 @@ void PadHubClient::Poll()
 		lobby.set( "pads", list );
 		Send( lobby );
 		if ( !m_lastScores.isNull() ) Send( m_lastScores );
+		if ( !m_lastProfiles.isNull() ) Send( m_lastProfiles );
 		if ( !m_lastMenu.isNull() ) Send( m_lastMenu );
 	}
 
@@ -198,6 +199,45 @@ bool PadHubClient::FindPlayer( const char *sdlPath, int *player, std::string *pr
 		return true;
 	}
 	return false;
+}
+
+const Json *PadHubClient::OtherAppEntry( const char *sdlPath, const char *serial ) const
+{
+	const Json *lobby = m_state.get( "lobby" );
+	const Json *pads = m_state.get( "pads" );
+	if ( !lobby ) return nullptr;
+	std::string padId;
+	if ( pads )
+		for ( auto &p : pads->a )
+			if ( ( sdlPath && *sdlPath && p.str( "path" ) == sdlPath ) || ( serial && *serial && p.str( "serial" ) == serial ) )
+				padId = p.str( "pad" );
+	for ( auto &e : lobby->a )
+	{
+		if ( e.str( "app" ) == m_app ) continue;
+		bool match = ( sdlPath && *sdlPath && e.str( "path" ) == sdlPath ) || ( !padId.empty() && e.str( "pad" ) == padId );
+		if ( match ) return &e;
+	}
+	return nullptr;
+}
+
+std::string PadHubClient::PersonFor( const char *sdlPath, const char *serial ) const
+{
+	const Json *e = OtherAppEntry( sdlPath, serial );
+	return e ? e->str( "person" ) : std::string();
+}
+
+std::string PadHubClient::ProfileFor( const char *sdlPath, const char *serial ) const
+{
+	const Json *e = OtherAppEntry( sdlPath, serial );
+	if ( !e ) return std::string();
+	std::string person = e->str( "person" );
+	if ( !person.empty() )
+		if ( const Json *people = m_state.get( "people" ) )
+			for ( auto &p : people->a )
+				if ( p.str( "name" ) == person )
+					if ( const Json *pr = p.get( "profiles" ) )
+						if ( pr->has( m_app.c_str() ) ) return pr->str( m_app.c_str() );
+	return e->str( "profile" );
 }
 
 int PadHubClient::MenuPlayer() const
@@ -331,6 +371,17 @@ void PadHubClient::Rumble( int player, float low, float high, int ms )
 	j.set( "low", ( double )low );
 	j.set( "high", ( double )high );
 	j.set( "ms", ms );
+	Send( j );
+}
+
+void PadHubClient::Profiles( const std::vector<std::string> &names )
+{
+	Json j = Cmd( "profiles" );
+	Json list = Json::array();
+	for ( auto &n : names ) list.push( n );
+	j.set( "names", list );
+	if ( j == m_lastProfiles ) return;
+	m_lastProfiles = j;
 	Send( j );
 }
 

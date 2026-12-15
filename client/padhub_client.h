@@ -44,6 +44,12 @@ public:
 	int MenuPlayer() const;                 // player number that controls the menus, or -1
 	std::vector<std::pair<std::string, int>> TeamScores() const;
 	const Json *Value( const char *key ) const;
+	// This game's profile name for whoever another game says is holding the pad: the name
+	// linked on the hub's People page if there is one, else the other game's own profile name.
+	// "" when no other game has the pad in its lobby.
+	std::string ProfileFor( const char *sdlPath, const char *serial = nullptr ) const;
+	// The person (People page name) another game says is holding the pad, or "".
+	std::string PersonFor( const char *sdlPath, const char *serial = nullptr ) const;
 
 	// ---- publishing (cleared by the hub when this app disconnects) ----
 	void Join( const char *sdlPath, int player, const std::string &profile, const std::string &team = "" );
@@ -59,6 +65,8 @@ public:
 	void Led( int player, int r, int g, int b );
 	void Rumble( int player, float low, float high, int ms );
 	void Set( const char *key, const Json &value );
+	// This game's saved profile names, offered for linking on the hub's People page
+	void Profiles( const std::vector<std::string> &names );
 
 private:
 	void Send( const Json &j );
@@ -74,7 +82,8 @@ private:
 	unsigned long long m_nextTry = 0;
 	std::string m_in, m_out;
 	std::vector<Json> m_published;          // our lobby entries, re-sent after a reconnect
-	Json m_lastScores, m_lastMenu;
+	Json m_lastScores, m_lastMenu, m_lastProfiles;
+	const Json *OtherAppEntry( const char *sdlPath, const char *serial ) const;
 	Json m_state;
 	bool m_changed = false;
 };

@@ -29,6 +29,14 @@ struct Pad
 	Uint32 lastLedApply = 0;
 };
 
+// Someone who plays: their profile name in each game, so games with different
+// profile names can tell it's the same person. Saved in people.json next to the exe.
+struct Person
+{
+	std::string name;
+	std::map<std::string, std::string> profiles;   // app name -> that app's profile name
+};
+
 struct LobbyEntry
 {
 	int client = 0;
@@ -73,6 +81,17 @@ public:
 	std::vector<std::string> AppNames() const;
 	int UnmatchedLobbyCount() const;
 
+	// People (profile links across games)
+	std::vector<Person> people;
+	std::map<std::string, std::vector<std::string>> knownProfiles;   // app -> profile names it has
+	int PersonFor( const std::string &app, const std::string &profile ) const;   // index or -1
+	void AddPerson( const std::string &name );
+	void RemovePerson( int i );
+	void RenamePerson( int i, const std::string &name );
+	void LinkProfile( int person, const std::string &app, const std::string &profile );   // "" unlinks
+	void SavePeople();
+	void NoteProfile( const std::string &app, const std::string &profile );
+
 	std::vector<Pad> pads;
 	int port = PADHUB_DEFAULT_PORT;
 	bool listening = false;
@@ -97,6 +116,7 @@ private:
 	Json StateJson() const;
 	void DropClient( HubClient &c );
 	void LoadSettings();
+	void LoadPeople();
 	void SaveSettings();
 	void Dirty() { m_dirty = true; }
 	HubClient *ClientById( int id );
@@ -115,4 +135,6 @@ private:
 	Uint32 m_lastPowerPoll = 0;
 	std::map<std::string, std::string> m_settings;
 	std::wstring m_settingsPath;
+	std::wstring m_peoplePath;
+	bool m_peopleDirty = false;
 };

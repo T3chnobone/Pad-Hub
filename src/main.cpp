@@ -291,8 +291,11 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_SWATCH, HIT_SLIDER, HIT_DEFAULT, HIT_RUMBLE };
-struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; };
+enum HitKind { HIT_SWATCH, HIT_SLIDER, HIT_DEFAULT, HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK };
+struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
+static int g_tab = 0;              // 0 controllers, 1 people
+static int g_editPerson = -1;      // person whose name is being typed
+static std::string g_editText;
 static std::vector<Hit> g_hits;
 static int g_scroll = 0;
 static int g_contentH = 0;
@@ -417,6 +420,8 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 	{
 		std::string profile = lobby->str( "profile" ), team = lobby->str( "team" );
 		info = profile.empty() ? "In the lobby" : "Profile: " + profile;
+		int person = who ? g_hub.PersonFor( who->app, profile ) : -1;
+		if ( person >= 0 && g_hub.people[ person ].name != profile ) info += " (" + g_hub.people[ person ].name + ")";
 		if ( !team.empty() ) info += "  \xC2\xB7  Team " + team;
 		if ( who && !who->app.empty() ) info += "  \xC2\xB7  " + who->app;
 	}
@@ -493,6 +498,17 @@ static void DrawHeader( int winW )
 {
 	Fill( 0, 0, winW, kHeaderH, Rgba( 24, 27, 35 ) );
 	UIText( "Pad Hub", 24, 14, 28, true, kText );
+	static const char *tabs[ 2 ] = { "Controllers", "People" };
+	int tx = 24 + TextWidth( "Pad Hub", 28, true ) + 24;
+	for ( int t = 0; t < 2; ++t )
+	{
+		int w = TextWidth( tabs[ t ], 15, true ) + 28;
+		SDL_Rect r = { tx, 18, w, 30 };
+		FillRound( r.x, r.y, r.w, r.h, 15, g_tab == t ? Rgba( 60, 66, 84 ) : ( Hover( r ) ? Rgba( 40, 44, 56 ) : Rgba( 30, 33, 42 ) ) );
+		UIText( tabs[ t ], r.x + w / 2, r.y + 5, 15, true, g_tab == t ? kText : kMuted, 1 );
+		g_hits.push_back( { r, HIT_TAB, "", t } );
+		tx += w + 8;
+	}
 	std::string sub;
 	SDL_Color subc = kMuted;
 	if ( !g_hub.listening ) { sub = g_hub.listenError; subc = kWarn; }
@@ -551,6 +567,105 @@ static void DrawHeader( int winW )
 	}
 }
 
+// Profile names each game knows, in a stable order (the People page's columns)
+static std::vector<std::string> PeopleApps()
+{
+	std::vector<std::string> apps;
+	for ( auto &kv : g_hub.knownProfiles ) apps.push_back( kv.first );
+	for ( auto &p : g_hub.people )
+		for ( auto &kv : p.profiles )
+			if ( std::find( apps.begin(), apps.end(), kv.first ) == apps.end() ) apps.push_back( kv.first );
+	std::sort( apps.begin(), apps.end() );
+	return apps;
+}
+
+static void DrawPeople( int winW, int winH )
+{
+	int viewH = winH - kHeaderH;
+	SDL_Rect clip = { 0, kHeaderH, winW, viewH };
+	SDL_RenderSetClipRect( g_ren, &clip );
+	std::vector<std::string> apps = PeopleApps();
+	const int nameW = 230, appW = 250, rowH = 48, delW = 84;
+	int y = kHeaderH + 24 - g_scroll;
+	int x = 32;
+	UIText( "Link the profile each person uses in each game, so games with different names still know who's playing.", x, y, 15, false, kMuted, 0, winW - 64 );
+	y += 34;
+	SDL_Rect add = { x, y, 130, 32 };
+	FillRound( add.x, add.y, add.w, add.h, 16, Hover( add ) ? Rgba( 70, 170, 100 ) : kAccent );
+	UIText( "+ Add person", add.x + add.w / 2, add.y + 6, 15, true, Rgba( 10, 30, 14 ), 1 );
+	g_hits.push_back( { add, HIT_PADD, "", 0 } );
+	y += 52;
+
+	if ( apps.empty() )
+	{
+		UIText( "No game has shared its profiles yet. Start GoldenEye or Micro Machines once while the hub is open.", x, y, 15, false, kMuted );
+		y += 30;
+	}
+	// column headings
+	UIText( "Person", x + 4, y, 14, true, kMuted );
+	for ( size_t j = 0; j < apps.size(); ++j ) UIText( apps[ j ], x + nameW + 16 + ( int )j * ( appW + 12 ) + 4, y, 14, true, kMuted, 0, appW - 8 );
+	y += 26;
+
+	for ( size_t i = 0; i < g_hub.people.size(); ++i )
+	{
+		const Person &p = g_hub.people[ i ];
+		SDL_Rect nr = { x, y, nameW, rowH - 10 };
+		bool editing = g_editPerson == ( int )i;
+		FillRound( nr.x, nr.y, nr.w, nr.h, 8, editing ? Rgba( 54, 60, 78 ) : ( Hover( nr ) ? kCardHi : kCard ) );
+		if ( editing )
+		{
+			bool caret = ( SDL_GetTicks() / 500 ) % 2 == 0;
+			int tw = UIText( g_editText, nr.x + 12, nr.y + 8, 16, true, kText, 0, nameW - 30 );
+			if ( caret ) Fill( nr.x + 14 + tw, nr.y + 9, 2, 20, kText );
+		}
+		else UIText( p.name, nr.x + 12, nr.y + 8, 16, true, kText, 0, nameW - 24 );
+		g_hits.push_back( { nr, HIT_PNAME, "", ( int )i } );
+
+		for ( size_t j = 0; j < apps.size(); ++j )
+		{
+			int cx = x + nameW + 16 + ( int )j * ( appW + 12 );
+			FillRound( cx, y, appW, rowH - 10, 8, kCard );
+			auto it = p.profiles.find( apps[ j ] );
+			bool linked = it != p.profiles.end();
+			UIText( linked ? it->second : "not linked", cx + appW / 2, y + 9, 15, linked, linked ? kText : kMuted, 1, appW - 70 );
+			SDL_Rect l = { cx, y, 32, rowH - 10 }, r = { cx + appW - 32, y, 32, rowH - 10 };
+			UIText( "<", l.x + 16, l.y + 7, 18, true, Hover( l ) ? kText : kMuted, 1 );
+			UIText( ">", r.x + 16, r.y + 7, 18, true, Hover( r ) ? kText : kMuted, 1 );
+			g_hits.push_back( { l, HIT_PLINK, apps[ j ], ( int )i, -1 } );
+			g_hits.push_back( { r, HIT_PLINK, apps[ j ], ( int )i, 1 } );
+		}
+		SDL_Rect del = { x + nameW + 16 + ( int )apps.size() * ( appW + 12 ), y + 5, delW, rowH - 20 };
+		FillRound( del.x, del.y, del.w, del.h, 14, Hover( del ) ? Rgba( 120, 50, 50 ) : Rgba( 44, 48, 60 ) );
+		UIText( "Remove", del.x + del.w / 2, del.y + 5, 13, false, kText, 1 );
+		g_hits.push_back( { del, HIT_PDEL, "", ( int )i } );
+		y += rowH;
+	}
+	if ( g_hub.people.empty() )
+		UIText( "Nobody yet. Add a person, then use < > to pick their profile in each game.", x, y + 6, 15, false, kMuted );
+	g_contentH = y + g_scroll - kHeaderH + 40;
+	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
+	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
+	SDL_RenderSetClipRect( g_ren, nullptr );
+}
+
+static void CommitEdit()
+{
+	if ( g_editPerson < 0 ) return;
+	std::string t = g_editText;
+	while ( !t.empty() && t.back() == ' ' ) t.pop_back();
+	if ( !t.empty() ) g_hub.RenamePerson( g_editPerson, t );
+	g_editPerson = -1;
+	SDL_StopTextInput();
+}
+
+static void StartEdit( int person, const std::string &text )
+{
+	CommitEdit();
+	g_editPerson = person;
+	g_editText = text;
+	SDL_StartTextInput();
+}
+
 static void Draw( Uint32 now )
 {
 	int winW, winH;
@@ -560,6 +675,12 @@ static void Draw( Uint32 now )
 	SDL_SetRenderDrawColor( g_ren, kBg.r, kBg.g, kBg.b, 255 );
 	SDL_RenderClear( g_ren );
 
+	if ( g_tab == 1 )
+	{
+		DrawPeople( winW, winH );
+		DrawHeader( winW );
+		return;
+	}
 	int cols = std::max( 1, ( winW - 24 ) / ( kCardW + 24 ) );
 	int n = ( int )g_hub.pads.size();
 	int rows = ( n + cols - 1 ) / cols;
@@ -601,11 +722,37 @@ static void SliderTo( const Hit &h, int mx, bool remember )
 	g_hub.SetPadLed( *p, rgb[ 0 ], rgb[ 1 ], rgb[ 2 ], remember );
 }
 
+static void CommitEdit();
 static void OnMouseDown( int mx, int my )
 {
 	for ( auto &h : g_hits )
 	{
 		if ( !Inside( h.r, mx, my ) ) continue;
+		if ( h.kind != HIT_PNAME ) CommitEdit();
+		switch ( h.kind )
+		{
+		case HIT_TAB: g_tab = h.arg; g_scroll = 0; return;
+		case HIT_PADD:
+			g_hub.AddPerson( "Person " + std::to_string( g_hub.people.size() + 1 ) );
+			StartEdit( ( int )g_hub.people.size() - 1, "" );
+			return;
+		case HIT_PNAME: if ( g_editPerson != h.arg ) StartEdit( h.arg, g_hub.people[ h.arg ].name ); return;
+		case HIT_PDEL: g_hub.RemovePerson( h.arg ); return;
+		case HIT_PLINK:
+		{
+			std::vector<std::string> opts( 1, "" );
+			for ( auto &nm : g_hub.knownProfiles[ h.pad ] ) opts.push_back( nm );
+			const Person &p = g_hub.people[ h.arg ];
+			auto it = p.profiles.find( h.pad );
+			int cur = 0;
+			if ( it != p.profiles.end() )
+				for ( size_t k = 1; k < opts.size(); ++k ) if ( _stricmp( opts[ k ].c_str(), it->second.c_str() ) == 0 ) cur = ( int )k;
+			int next = ( cur + h.arg2 + ( int )opts.size() ) % ( int )opts.size();
+			g_hub.LinkProfile( h.arg, h.pad, opts[ next ] );
+			return;
+		}
+		default: break;
+		}
 		Pad *p = FindPad( h.pad );
 		if ( !p ) return;
 		switch ( h.kind )
@@ -614,9 +761,11 @@ static void OnMouseDown( int mx, int my )
 		case HIT_DEFAULT: g_hub.ClearPadLed( *p ); break;
 		case HIT_RUMBLE: g_hub.Rumble( *p ); break;
 		case HIT_SLIDER: g_dragging = true; g_drag = h; SliderTo( h, mx, false ); break;
+		default: break;
 		}
 		return;
 	}
+	CommitEdit();   // clicked nothing: finish typing a name
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +916,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	{
 		if ( !wcscmp( argv[ i ], L"--background" ) ) background = true;
 		else if ( !wcscmp( argv[ i ], L"--demo" ) ) demo = true;
+		else if ( !wcscmp( argv[ i ], L"--people" ) ) g_tab = 1;
 		else if ( !wcscmp( argv[ i ], L"--snapshot" ) && i + 1 < argc ) { snapshot = argv[ ++i ]; demo = true; }
 	}
 
@@ -914,6 +1064,20 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 			case SDL_CONTROLLERDEVICEADDED: g_hub.OnDeviceAdded( e.cdevice.which ); break;
 			case SDL_CONTROLLERDEVICEREMOVED: g_hub.OnDeviceRemoved( e.cdevice.which ); break;
 			case SDL_CONTROLLERBUTTONDOWN: g_hub.OnButton( e.cbutton.which ); break;
+			case SDL_TEXTINPUT:
+				if ( g_editPerson >= 0 && g_editText.size() < 40 ) g_editText += e.text.text;
+				break;
+			case SDL_KEYDOWN:
+				if ( g_editPerson >= 0 )
+				{
+					if ( e.key.sym == 8 && !g_editText.empty() )   // backspace: one UTF-8 character
+					{
+						do g_editText.pop_back(); while ( !g_editText.empty() && ( g_editText.back() & 0xC0 ) == 0x80 );
+					}
+					else if ( e.key.sym == 13 || e.key.sym == 0x40000058 ) CommitEdit();   // Enter / keypad Enter
+					else if ( e.key.sym == 27 ) { g_editText.clear(); CommitEdit(); }  // Esc: keep the old name
+				}
+				break;
 			case SDL_QUIT: break; // only the tray's Quit ends the hub
 			}
 			got = SDL_PollEvent( &e );
