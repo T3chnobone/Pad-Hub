@@ -310,7 +310,7 @@ static Hit g_drag;
 enum Layout { LAYOUT_GRID, LAYOUT_ROW, LAYOUT_COLUMN };
 static int g_layout = LAYOUT_GRID;
 static float g_uiScale = 1.0f;       // the whole window is drawn smaller when a row/column would not fit
-static const int kMinW = 470;
+static const int kMinW = 520;   // room for the title and all three tabs
 static const float kMinScale = 0.6f; // below this text gets unreadable; scroll instead
 struct AnchorDef { const char *key, *label; int col, row; };
 static const AnchorDef kAnchors[ 9 ] = {
@@ -553,10 +553,11 @@ static void DrawHeader( int winW )
 			for ( size_t i = 0; i < apps.size(); ++i ) sub += ( i ? ", " : "" ) + apps[ i ];
 		}
 	}
-	UIText( sub, 26, 54, 15, false, subc, 0, winW / 2 );
+	int subMax = winW < 900 ? winW - 52 : winW / 2;   // a narrow (side-anchored) window has no scores beside it
+	UIText( sub, 26, 54, 15, false, subc, 0, subMax );
 
 	// right side: menu owner and team scores, left out when a narrow window has no room
-	int leftLimit = std::max( tx, 26 + std::min( TextWidth( sub, 15, false ), winW / 2 ) ) + 16;
+	int leftLimit = std::max( tx, 26 + std::min( TextWidth( sub, 15, false ), subMax ) ) + 16;
 	int rx = winW - 24;
 	const Json &sc = g_hub.Scores();
 	const Json *teams = sc.get( "teams" );
@@ -926,7 +927,7 @@ static void ApplyAnchor()
 		// back to a normal free window
 		g_layout = LAYOUT_GRID;
 		SetUiScale( 1.0f );
-		SDL_SetWindowMinimumSize( g_window, kMinW, 420 );
+		SDL_SetWindowMinimumSize( g_window, 470, 420 );
 		RECT r = { 0, 0, std::min( 1320, workW ), std::min( 760, workH ) };
 		AdjustWindowRectEx( &r, ( DWORD )GetWindowLongW( h, GWL_STYLE ), FALSE, ( DWORD )GetWindowLongW( h, GWL_EXSTYLE ) );
 		int ow = std::min( ( int )( r.right - r.left ), workW ), oh = std::min( ( int )( r.bottom - r.top ), workH );
