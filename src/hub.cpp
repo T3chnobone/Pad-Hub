@@ -386,7 +386,7 @@ void Hub::AddDemoPads()
 		{ PADTYPE_XBOX360, 0, "Xbox 360 Controller", 0, 0, 0, false },
 		{ PADTYPE_PS5, 1, "DualSense Wireless Controller", 40, 90, 255, true },
 		{ PADTYPE_PS4, 2, "PS4 Controller", 255, 40, 40, true },
-		{ PADTYPE_XBOX360, 3, "Xbox 360 Controller", 0, 0, 0, false },
+		{ PADTYPE_XBOXONE, 3, "Xbox One Controller", 0, 0, 0, false },
 	};
 	int n = 0;
 	for ( auto &d : demo )

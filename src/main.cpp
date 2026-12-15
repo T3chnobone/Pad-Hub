@@ -282,7 +282,7 @@ static const int kImgW = 368;
 static const int kImgH = 276;
 static const int kHeaderH = 92;
 
-enum PicKind { PIC_X360, PIC_PS4, PIC_PS5, PIC_COUNT };
+enum PicKind { PIC_X360, PIC_PS4, PIC_PS5, PIC_XONE, PIC_COUNT };
 static SDL_Texture *g_pics[ PIC_COUNT ] = {};
 
 struct Swatch { const char *name; int r, g, b; };
@@ -316,6 +316,7 @@ static PicKind PicFor( int type )
 {
 	if ( type == PADTYPE_PS5 ) return PIC_PS5;
 	if ( type == PADTYPE_PS4 || type == PADTYPE_PS3 ) return PIC_PS4;
+	if ( type == PADTYPE_XBOXONE ) return g_pics[ PIC_XONE ] ? PIC_XONE : PIC_X360;
 	return PIC_X360;
 }
 
@@ -383,7 +384,7 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 	if ( pic )
 	{
 		SDL_Rect dst = { ix, iy, kImgW, kImgH };
-		bool other = p.type != PADTYPE_XBOX360 && p.type != PADTYPE_PS4 && p.type != PADTYPE_PS5;
+		bool other = p.type != PADTYPE_XBOX360 && p.type != PADTYPE_XBOXONE && p.type != PADTYPE_PS4 && p.type != PADTYPE_PS5;
 		SDL_SetTextureAlphaMod( pic, other ? 110 : 255 );
 		SDL_RenderCopy( g_ren, pic, nullptr, &dst );
 		SDL_SetTextureAlphaMod( pic, 255 );
@@ -482,6 +483,11 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 		}
 		else
 			UIText( "Ring light: slot unknown (not using the Xbox driver?)", x + 16, ty, 14, false, kMuted );
+	}
+	else if ( p.type == PADTYPE_XBOXONE )
+	{
+		UIText( "The Xbox button light has no player number,", x + 16, ty, 14, false, kMuted );
+		UIText( "so the badge above shows its XInput slot.", x + 16, ty + 20, 14, false, kMuted );
 	}
 	else
 		UIText( "This pad has no light the hub can change.", x + 16, ty, 14, false, kMuted );
@@ -968,7 +974,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 		return 1;
 	}
 
-	g_window = SDL_CreateWindow( "Pad Hub", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1320, 760,
+	g_window = SDL_CreateWindow( "Pad Hub", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1320, snapshot.empty() ? 760 : 1340,
 		SDL_WINDOW_RESIZABLE | ( background ? SDL_WINDOW_HIDDEN : 0 ) );
 	g_ren = g_window ? SDL_CreateRenderer( g_window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC ) : nullptr;
 	if ( !g_ren && g_window ) g_ren = SDL_CreateRenderer( g_window, -1, 0 );
@@ -982,7 +988,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 
 	// pictures
 	std::wstring assets = ExeDir() + L"assets\\";
-	const wchar_t *files[ PIC_COUNT ] = { L"xbox360.png", L"ps4.png", L"ps5.png" };
+	const wchar_t *files[ PIC_COUNT ] = { L"xbox360.png", L"ps4.png", L"ps5.png", L"xboxone.png" };
 	for ( int i = 0; i < PIC_COUNT; ++i )
 	{
 		Image img;
