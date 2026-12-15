@@ -6,8 +6,9 @@ controller, lobby, profile, score and menu information with any game or tool tha
 - **Window:** shows every connected pad with its picture (Xbox 360, PS4, PS5; other pads use the
   closest picture, faded), its battery, and what the connected games say about it (player, profile, team,
   menu control).
-- **PS4 / PS5:** pick a light bar colour from the swatches or the R/G/B sliders. The colour is
-  remembered per pad (by serial) in `pad-hub.ini`. "Default" hands it back to SDL's player colour.
+- **PS4 / PS5:** each card shows the light bar's colour on the picture and by name. Games set it
+  through the hub (`led` command); until one does, the card shows SDL's default colour for the pad's
+  player number. The colour can't be changed from the hub window.
 - **Xbox 360:** Windows lights the ring quadrant from the pad's XInput slot. The hub reads XInput
   itself and matches each pad to its slot, then shows the same quadrant lit on the picture and on a
   larger ring badge. (SDL's player index is not the slot: SDL reads Xbox pads through Raw Input and
