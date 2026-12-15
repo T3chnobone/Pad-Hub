@@ -52,7 +52,11 @@ the linked name if there is one, otherwise the other game's profile name.
 TCP on `127.0.0.1:27935` (change with `port=` in `pad-hub.ini`). Each message is one JSON object on
 one line, both ways. `tools/test_client.py` is a working example.
 
-Whatever an app publishes (lobby, scores, menu, values) is removed when it disconnects.
+Whatever an app publishes (scores, menu, values) is removed when it disconnects, except its lobby:
+that is kept as the app's **last lobby**, so the next game started can pick the same players up
+(same player numbers, profiles and People links). A kept lobby is replaced when the same app
+publishes a new one, or when another app that had the same pads closes later. A running app's
+entry for a pad always comes before a kept one. Kept entries match pads by `path`/`serial`.
 
 ### Finding a pad
 
@@ -94,7 +98,7 @@ index, which lights the matching player dots on a PS5 pad.
 - `{"type":"state", ...}`, sent to every app whenever anything changes:
   - `pads`: `[{pad, type, type_name, name, path, serial, guid, vendor, product, player_index, xinput, battery, has_led, led, lobby, menu}]`
     (`type` is `xbox360`, `xboxone`, `ps4`, `ps5`, `switch_pro`, ...; `lobby` is that pad's lobby entry or null)
-  - `lobby`: every lobby entry, with the matched `pad` id (null if no pad matched), `app`, and `person`
+  - `lobby`: every lobby entry, with the matched `pad` id (null if no pad matched), `app`, `kept` (true for a closed app's last lobby), and `person`
     (the People page name linked to that app's profile, or null)
   - `scores`, `menu`: as last sent, plus `app` (and the matched `pad` for menu)
   - `people`: `[{name, profiles: {app: profile}}]` from the People page

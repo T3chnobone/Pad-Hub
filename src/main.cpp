@@ -395,8 +395,9 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 
 	// heading
 	int ty = iy + kImgH + 4;
-	const HubClient *who = nullptr;
-	const Json *lobby = g_hub.LobbyFor( p, &who );
+	std::string lobbyApp;
+	bool lobbyKept = false;
+	const Json *lobby = g_hub.LobbyFor( p, nullptr, &lobbyApp, &lobbyKept );
 	std::string badge;
 	if ( lobby && lobby->has( "player" ) ) badge = "Player " + lobby->str( "player" );
 	else if ( ( p.type == PADTYPE_XBOX360 || p.type == PADTYPE_XBOXONE ) && p.playerIndex >= 0 && p.playerIndex < 4 )
@@ -421,10 +422,10 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 	{
 		std::string profile = lobby->str( "profile" ), team = lobby->str( "team" );
 		info = profile.empty() ? "In the lobby" : "Profile: " + profile;
-		int person = who ? g_hub.PersonFor( who->app, profile ) : -1;
+		int person = g_hub.PersonFor( lobbyApp, profile );
 		if ( person >= 0 && g_hub.people[ person ].name != profile ) info += " (" + g_hub.people[ person ].name + ")";
 		if ( !team.empty() ) info += "  \xC2\xB7  Team " + team;
-		if ( who && !who->app.empty() ) info += "  \xC2\xB7  " + who->app;
+		if ( !lobbyApp.empty() ) info += "  \xC2\xB7  " + lobbyApp + ( lobbyKept ? " (closed)" : "" );
 	}
 	else info = "Not in a game lobby";
 	UIText( info, x + 16, ty, 15, lobby != nullptr, lobby ? kText : kMuted, 0, kCardW - 32 );

@@ -211,12 +211,15 @@ const Json *PadHubClient::OtherAppEntry( const char *sdlPath, const char *serial
 		for ( auto &p : pads->a )
 			if ( ( sdlPath && *sdlPath && p.str( "path" ) == sdlPath ) || ( serial && *serial && p.str( "serial" ) == serial ) )
 				padId = p.str( "pad" );
-	for ( auto &e : lobby->a )
-	{
-		if ( e.str( "app" ) == m_app ) continue;
-		bool match = ( sdlPath && *sdlPath && e.str( "path" ) == sdlPath ) || ( !padId.empty() && e.str( "pad" ) == padId );
-		if ( match ) return &e;
-	}
+	// A running game's entry first, then a closed game's kept last lobby.
+	for ( int pass = 0; pass < 2; ++pass )
+		for ( auto &e : lobby->a )
+		{
+			bool kept = e.get( "kept" ) && e.get( "kept" )->t == Json::Bool && e.get( "kept" )->b;
+			if ( kept != ( pass == 1 ) || ( !kept && e.str( "app" ) == m_app ) ) continue;
+			bool match = ( sdlPath && *sdlPath && e.str( "path" ) == sdlPath ) || ( serial && *serial && e.str( "serial" ) == serial ) || ( !padId.empty() && e.str( "pad" ) == padId );
+			if ( match ) return &e;
+		}
 	return nullptr;
 }
 

@@ -497,15 +497,25 @@ Pad *Hub::Resolve( const Json &m, bool allowPlayer )
 	return nullptr;
 }
 
-const Json *Hub::LobbyFor( const Pad &pad, const HubClient **who ) const
+const Json *Hub::LobbyFor( const Pad &pad, const HubClient **who, std::string *app, bool *kept ) const
 {
-	for ( auto &e : m_lobby )
-		if ( Resolve( e.entry, false ) == &pad )
-		{
-			if ( who ) *who = ClientById( e.client );
-			return &e.entry;
-		}
+	// Connected apps first; a closed app's kept lobby only when no running app has the pad.
+	for ( int pass = 0; pass < 2; ++pass )
+		for ( auto &e : m_lobby )
+			if ( e.kept == ( pass == 1 ) && Resolve( e.entry, false ) == &pad )
+			{
+				if ( who ) *who = e.kept ? nullptr : ClientById( e.client );
+				if ( app ) *app = e.app;
+				if ( kept ) *kept = e.kept;
+				return &e.entry;
+			}
 	return nullptr;
+}
+
+// An app published a new lobby: its kept (closed) lobby from before is replaced.
+void Hub::DropKeptLobby( const std::string &app )
+{
+	m_lobby.erase( std::remove_if( m_lobby.begin(), m_lobby.end(), [ & ]( const LobbyEntry &e ) { return e.kept && e.app == app; } ), m_lobby.end() );
 }
 
 int Hub::UnmatchedLobbyCount() const
@@ -599,13 +609,15 @@ Json Hub::PadJson( const Pad &p ) const
 		j.set( "led", rgb );
 	}
 	else j.set( "led", Json() );
-	const HubClient *who = nullptr;
-	const Json *e = LobbyFor( p, &who );
+	std::string app;
+	bool kept = false;
+	const Json *e = LobbyFor( p, nullptr, &app, &kept );
 	if ( e )
 	{
 		Json l = *e;
-		l.set( "app", who ? who->app : "" );
-		int person = who ? PersonFor( who->app, e->str( "profile" ) ) : -1;
+		l.set( "app", app );
+		l.set( "kept", kept );
+		int person = PersonFor( app, e->str( "profile" ) );
 		l.set( "person", person >= 0 ? Json( people[ person ].name ) : Json() );
 		j.set( "lobby", l );
 	}
@@ -628,9 +640,9 @@ Json Hub::StateJson() const
 		Json l = e.entry;
 		const Pad *p = Resolve( e.entry, false );
 		l.set( "pad", p ? Json( p->id ) : Json() );
-		const HubClient *c = ClientById( e.client );
-		l.set( "app", c ? c->app : "" );
-		int person = c ? PersonFor( c->app, e.entry.str( "profile" ) ) : -1;
+		l.set( "app", e.app );
+		l.set( "kept", e.kept );
+		int person = PersonFor( e.app, e.entry.str( "profile" ) );
 		l.set( "person", person >= 0 ? Json( people[ person ].name ) : Json() );
 		lobby.push( l );
 	}
@@ -732,10 +744,12 @@ void Hub::Handle( HubClient &c, const std::string &line )
 	}
 	else if ( cmd == "lobby" ) // replace this app's whole lobby
 	{
-		m_lobby.erase( std::remove_if( m_lobby.begin(), m_lobby.end(), [ & ]( const LobbyEntry &e ) { return e.client == c.id; } ), m_lobby.end() );
-		if ( const Json *list = m.get( "pads" ) )
+		m_lobby.erase( std::remove_if( m_lobby.begin(), m_lobby.end(), [ & ]( const LobbyEntry &e ) { return !e.kept && e.client == c.id; } ), m_lobby.end() );
+		const Json *list = m.get( "pads" );
+		if ( list && !list->a.empty() ) DropKeptLobby( c.app );
+		if ( list )
 			for ( auto &e : list->a )
-				if ( e.isObj() ) { LobbyEntry le; le.client = c.id; le.entry = e; m_lobby.push_back( le ); NoteProfile( c.app, e.str( "profile" ) ); }
+				if ( e.isObj() ) { LobbyEntry le; le.client = c.id; le.app = c.app; le.entry = e; m_lobby.push_back( le ); NoteProfile( c.app, e.str( "profile" ) ); }
 		ApplyPlayerLeds();
 		Dirty();
 	}
@@ -745,9 +759,10 @@ void Hub::Handle( HubClient &c, const std::string &line )
 		e.o.erase( std::remove_if( e.o.begin(), e.o.end(), []( const std::pair<std::string, Json> &kv ) { return kv.first == "cmd"; } ), e.o.end() );
 		int player = ( int )m.num( "player", -1 );
 		bool replaced = false;
+		DropKeptLobby( c.app );
 		for ( auto &le : m_lobby )
-			if ( le.client == c.id && player >= 0 && ( int )le.entry.num( "player", -2 ) == player ) { le.entry = e; replaced = true; }
-		if ( !replaced ) { LobbyEntry le; le.client = c.id; le.entry = e; m_lobby.push_back( le ); }
+			if ( !le.kept && le.client == c.id && player >= 0 && ( int )le.entry.num( "player", -2 ) == player ) { le.entry = e; replaced = true; }
+		if ( !replaced ) { LobbyEntry le; le.client = c.id; le.app = c.app; le.entry = e; m_lobby.push_back( le ); }
 		NoteProfile( c.app, e.str( "profile" ) );
 		ApplyPlayerLeds();
 		Dirty();
@@ -757,7 +772,7 @@ void Hub::Handle( HubClient &c, const std::string &line )
 		int player = ( int )m.num( "player", -1 );
 		Pad *p = Resolve( m, false );
 		m_lobby.erase( std::remove_if( m_lobby.begin(), m_lobby.end(), [ & ]( const LobbyEntry &e ) {
-			if ( e.client != c.id ) return false;
+			if ( e.kept || e.client != c.id ) return false;
 			if ( player >= 0 ) return ( int )e.entry.num( "player", -2 ) == player;
 			return p && Resolve( e.entry, false ) == p;
 		} ), m_lobby.end() );
@@ -824,8 +839,38 @@ void Hub::DropClient( HubClient &c )
 	Log( "Client %d (%s) left", c.id, c.app.c_str() );
 	closesocket( ( SOCKET )c.sock );
 	int id = c.id;
-	// Everything an app published goes away with it.
-	m_lobby.erase( std::remove_if( m_lobby.begin(), m_lobby.end(), [ & ]( const LobbyEntry &e ) { return e.client == id; } ), m_lobby.end() );
+	// Everything an app published goes away with it, except its lobby: that is kept
+	// as the last lobby, so the next game can pick the same players up. It replaces
+	// any older kept lobby of this app and any other kept entry for the same pads.
+	bool hasLobby = false;
+	for ( auto &e : m_lobby ) if ( !e.kept && e.client == id ) hasLobby = true;
+	if ( hasLobby )
+	{
+		DropKeptLobby( c.app );
+		std::vector<const Pad *> mine;
+		for ( auto &e : m_lobby ) if ( !e.kept && e.client == id ) mine.push_back( Resolve( e.entry, false ) );
+		m_lobby.erase( std::remove_if( m_lobby.begin(), m_lobby.end(), [ & ]( const LobbyEntry &e ) {
+			if ( !e.kept ) return false;
+			const Pad *p = Resolve( e.entry, false );
+			return p && std::find( mine.begin(), mine.end(), p ) != mine.end();
+		} ), m_lobby.end() );
+		for ( auto &e : m_lobby )
+			if ( !e.kept && e.client == id )
+			{
+				e.kept = true;
+				e.client = 0;
+				// Keep the pad by path/serial too, so it still matches if its hub id changes.
+				if ( const Pad *p = Resolve( e.entry, false ) )
+				{
+					if ( !e.entry.has( "path" ) && !p->path.empty() ) e.entry.set( "path", p->path );
+					if ( !e.entry.has( "serial" ) && !p->serial.empty() ) e.entry.set( "serial", p->serial );
+					// Hub pad ids are handed out again after a reconnect: match kept entries by path/serial only.
+					if ( !p->path.empty() || !p->serial.empty() )
+						e.entry.o.erase( std::remove_if( e.entry.o.begin(), e.entry.o.end(), []( const std::pair<std::string, Json> &kv ) { return kv.first == "pad"; } ), e.entry.o.end() );
+				}
+			}
+		Log( "Kept %s's last lobby", c.app.c_str() );
+	}
 	if ( m_scoresClient == id ) { m_scores = Json(); m_scoresClient = 0; }
 	if ( m_menuClient == id ) { m_menu = Json(); m_menuClient = 0; }
 	for ( auto it = m_values.begin(); it != m_values.end(); )

@@ -39,7 +39,9 @@ struct Person
 
 struct LobbyEntry
 {
-	int client = 0;
+	int client = 0;              // 0 once the app has closed (a kept entry)
+	std::string app;             // the app that sent it
+	bool kept = false;           // the app closed: its last lobby is kept until a newer one replaces it
 	Json entry;                  // as sent: matcher fields + player/profile/team/...
 };
 
@@ -73,7 +75,8 @@ public:
 	void Rumble( Pad &pad );
 
 	// Queries used by the UI
-	const Json *LobbyFor( const Pad &pad, const HubClient **who = nullptr ) const;
+	// The pad's lobby entry: a connected app's first, else the last lobby of a closed app.
+	const Json *LobbyFor( const Pad &pad, const HubClient **who = nullptr, std::string *app = nullptr, bool *kept = nullptr ) const;
 	bool IsMenuPad( const Pad &pad ) const;
 	std::string MenuLabel() const;
 	const Json &Scores() const { return m_scores; }
@@ -126,6 +129,7 @@ private:
 	std::vector<HubClient> m_clients;
 	int m_nextClient = 1;
 	std::vector<LobbyEntry> m_lobby;
+	void DropKeptLobby( const std::string &app );
 	Json m_scores;
 	int m_scoresClient = 0;
 	Json m_menu;
