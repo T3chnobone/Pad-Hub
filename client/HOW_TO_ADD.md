@@ -57,6 +57,10 @@ g_padHub.Join( SDL_GameControllerPath( controller ), 1, "Bond", "MI6" );
 // when a player leaves
 g_padHub.Leave( 1 );
 
+// or simplest: send the whole lobby every so often (only sent when it changes)
+std::vector<Json> lobby;  // one Json::object() per player: path, player, profile, team
+g_padHub.SetLobby( lobby );
+
 // when scores change (only sends if they actually changed, so calling it every frame is fine)
 g_padHub.Scores( { { "MI6", 12 }, { "Janus", 9 } } );
 
