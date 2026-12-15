@@ -19,3 +19,7 @@ target_compile_options(pad-hub PRIVATE /W3 /utf-8)
 add_custom_command(TARGET pad-hub POST_BUILD
 	COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:pad-hub>/assets
 	COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PADHUB_SDL2_DLL}" $<TARGET_FILE_DIR:pad-hub>/SDL2.dll)
+
+# Console check for the drop-in game client (run it while the hub is running).
+add_executable(padhub-client-test tools/client_test.cpp client/padhub_client.cpp client/json.cpp)
+target_compile_options(padhub-client-test PRIVATE /W3 /utf-8)
