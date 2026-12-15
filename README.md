@@ -37,6 +37,16 @@ cmake --build build --config Release
 `-A Win32` matches the 32-bit SDL2.dll that the GoldenEye: Source mod ships (copied from
 `PADHUB_SDL2_DLL`). For a 64-bit build, use `-A x64` and point `PADHUB_SDL2_DLL` at a 64-bit SDL2.dll.
 
+## People
+
+The **People** page links one person's profile names across games ("Anthony" is Bond in
+GoldenEye and ANTHONY in Micro Machines). Click **+ Add person**, type a name, then use **< >**
+in each game's column to pick that person's profile there. A game's column appears once it has
+connected and sent its profile list. Saved in `people.json` next to the exe.
+
+A game asks the hub for its own name for whoever holds a pad with `PadHubClient::ProfileFor(path)`:
+the linked name if there is one, otherwise the other game's profile name.
+
 ## Protocol
 
 TCP on `127.0.0.1:27935` (change with `port=` in `pad-hub.ini`). Each message is one JSON object on
@@ -71,6 +81,7 @@ Commands that refer to a pad accept any one of these fields, checked in this ord
 | `led` | `<pad match>`, `rgb`: `[r,g,b]` or `null`, `remember`?: true | sets a PS4/PS5 light bar (`null` = default) |
 | `rumble` | `<pad match>`, `low`, `high` (0-1), `ms` | rumbles a pad |
 | `set` | `key`, `value` (`null` deletes) | shared key/value for anything else |
+| `profiles` | `names`: list of this game's saved profile names | offered for linking on the People page |
 | `ping` | | hub replies `pong` after applying everything sent before it |
 
 Extra fields in lobby entries (e.g. `character`, `color`) are kept and passed back to every app.
@@ -83,8 +94,10 @@ index, which lights the matching player dots on a PS5 pad.
 - `{"type":"state", ...}`, sent to every app whenever anything changes:
   - `pads`: `[{pad, type, type_name, name, path, serial, guid, vendor, product, player_index, xinput, battery, has_led, led, lobby, menu}]`
     (`type` is `xbox360`, `xboxone`, `ps4`, `ps5`, `switch_pro`, ...; `lobby` is that pad's lobby entry or null)
-  - `lobby`: every lobby entry, with the matched `pad` id (null if no pad matched) and `app`
+  - `lobby`: every lobby entry, with the matched `pad` id (null if no pad matched), `app`, and `person`
+    (the People page name linked to that app's profile, or null)
   - `scores`, `menu`: as last sent, plus `app` (and the matched `pad` for menu)
+  - `people`: `[{name, profiles: {app: profile}}]` from the People page
   - `values`: the shared key/values
   - `apps`: connected apps
 - `{"type":"pong"}`, `{"type":"error","message":"..."}`
