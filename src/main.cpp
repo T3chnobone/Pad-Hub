@@ -512,7 +512,18 @@ static void DrawHeader( int winW )
 	// right side: menu owner and team scores
 	int rx = winW - 24;
 	const Json &sc = g_hub.Scores();
-	if ( const Json *teams = sc.get( "teams" ) )
+	const Json *teams = sc.get( "teams" );
+	Json topPlayers;
+	if ( ( !teams || teams->a.empty() ) && sc.get( "players" ) )
+	{
+		// No teams: show the top four players instead
+		std::vector<Json> ps = sc.get( "players" )->a;
+		std::stable_sort( ps.begin(), ps.end(), []( const Json &a, const Json &b ) { return a.num( "score" ) > b.num( "score" ); } );
+		topPlayers = Json::array();
+		for ( size_t i = 0; i < ps.size() && i < 4; ++i ) topPlayers.push( ps[ i ] );
+		teams = &topPlayers;
+	}
+	if ( teams )
 	{
 		for ( int i = ( int )teams->a.size() - 1; i >= 0; --i )
 		{

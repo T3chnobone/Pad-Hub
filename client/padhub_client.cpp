@@ -263,6 +263,31 @@ void PadHubClient::ClearLobby()
 	Send( j );
 }
 
+void PadHubClient::SetLobby( const std::vector<Json> &entries )
+{
+	if ( entries.size() == m_published.size() )
+	{
+		bool same = true;
+		for ( size_t i = 0; i < entries.size() && same; ++i ) same = entries[ i ] == m_published[ i ];
+		if ( same ) return;
+	}
+	m_published = entries;
+	Json j = Cmd( "lobby" );
+	Json list = Json::array();
+	for ( auto &e : entries ) list.push( e );
+	j.set( "pads", list );
+	Send( j );
+}
+
+void PadHubClient::ScoresJson( const Json &scores )
+{
+	Json j = scores;
+	j.set( "cmd", "scores" );
+	if ( j == m_lastScores ) return;
+	m_lastScores = j;
+	Send( j );
+}
+
 void PadHubClient::Scores( const std::vector<std::pair<std::string, int>> &teams )
 {
 	Json j = Cmd( "scores" );

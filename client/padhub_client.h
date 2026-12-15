@@ -50,6 +50,10 @@ public:
 	void JoinEntry( const Json &entry );    // full control: any match field + player/profile/team/extras
 	void Leave( int player );
 	void ClearLobby();
+	// Replaces this app's whole lobby; sends only when it differs from the last one
+	void SetLobby( const std::vector<Json> &entries );
+	// Scores with full control: any fields (teams, players, mode...); sends only on change
+	void ScoresJson( const Json &scores );
 	void Scores( const std::vector<std::pair<std::string, int>> &teams );
 	void Menu( int player );                // -1 clears
 	void Led( int player, int r, int g, int b );
