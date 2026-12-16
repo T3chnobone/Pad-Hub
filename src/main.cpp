@@ -134,6 +134,10 @@ static SDL_Texture *MakeTexture( const uint32_t *px, int w, int h )
 // ---------------------------------------------------------------------------
 // Text (GDI renders, SDL draws)
 // ---------------------------------------------------------------------------
+// Everything is laid out in 96-DPI units and drawn at g_drawScale (monitor DPI x anchor fit).
+// Text and pictures are rasterised at the final pixel size so they stay sharp.
+static float g_drawScale = 1.0f;
+
 struct TextTex { SDL_Texture *tex = nullptr; int w = 0, h = 0; Uint32 used = 0; };
 static std::unordered_map<std::string, TextTex> g_text;
 
@@ -193,25 +197,30 @@ static TextTex &Text( const std::string &s, int px, bool bold )
 	return g_text[ key ] = tt;
 }
 
+static int RasterPx( int px ) { return std::max( 1, ( int )lroundf( px * g_drawScale ) ); }
+
 // Draws text; returns its width. align: 0 left, 1 centre, 2 right (relative to x). maxW clips.
 static int UIText( const std::string &s, int x, int y, int px, bool bold, SDL_Color c, int align = 0, int maxW = 0 )
 {
 	if ( s.empty() ) return 0;
-	TextTex &t = Text( s, px, bold );
+	TextTex &t = Text( s, RasterPx( px ), bold );
 	if ( !t.tex ) return 0;
-	int w = t.w;
-	if ( maxW > 0 && w > maxW ) w = maxW;
+	float k = g_drawScale;
+	int srcW = t.w;
+	if ( maxW > 0 && srcW > ( int )( maxW * k ) ) srcW = std::max( 1, ( int )( maxW * k ) );
+	int w = ( int )ceilf( srcW / k );
 	if ( align == 1 ) x -= w / 2;
 	else if ( align == 2 ) x -= w;
 	SDL_SetTextureColorMod( t.tex, c.r, c.g, c.b );
 	SDL_SetTextureAlphaMod( t.tex, c.a );
-	SDL_Rect src = { 0, 0, w, t.h };
-	SDL_Rect dst = { x, y, w, t.h };
-	SDL_RenderCopy( g_ren, t.tex, &src, &dst );
+	// one texture pixel per screen pixel, on whole pixels, so nothing is resampled
+	SDL_Rect src = { 0, 0, srcW, t.h };
+	SDL_FRect dst = { roundf( x * k ) / k, roundf( y * k ) / k, srcW / k, t.h / k };
+	SDL_RenderCopyF( g_ren, t.tex, &src, &dst );
 	return w;
 }
 
-static int TextWidth( const std::string &s, int px, bool bold ) { return s.empty() ? 0 : Text( s, px, bold ).w; }
+static int TextWidth( const std::string &s, int px, bool bold ) { return s.empty() ? 0 : ( int )ceilf( Text( s, RasterPx( px ), bold ).w / g_drawScale ); }
 
 // ---------------------------------------------------------------------------
 // Shapes
@@ -310,6 +319,7 @@ static int g_mouseX = -1, g_mouseY = -1;
 enum Layout { LAYOUT_GRID, LAYOUT_ROW, LAYOUT_COLUMN };
 static int g_layout = LAYOUT_GRID;
 static float g_uiScale = 1.0f;       // the whole window is drawn smaller when a row/column would not fit
+static float g_picScale = 0;         // g_drawScale the pad pictures were last loaded at
 static const int kMinW = 420;   // room for the title and all three tabs
 static const float kMinScale = 0.6f; // below this text gets unreadable; scroll instead
 struct AnchorDef { const char *key, *label; int col, row; };
@@ -319,7 +329,9 @@ static const AnchorDef kAnchors[ 9 ] = {
 	{ "bottom-left", "Bottom left", 0, 2 }, { "bottom", "Bottom", 1, 2 }, { "bottom-right", "Bottom right", 2, 2 },
 };
 static const int kAnchorNone = 4;
-static void ApplyAnchor();
+static void ApplyAnchor( bool startup = false );
+static float DpiScale();
+static void LoadPics( float scale );
 static bool StartupEnabled();
 static void SetStartup( bool on );
 
@@ -764,7 +776,10 @@ static void Draw( Uint32 now )
 {
 	int outW, outH;
 	SDL_GetRendererOutputSize( g_ren, &outW, &outH );
-	int winW = ( int )( outW / g_uiScale ), winH = ( int )( outH / g_uiScale );   // drawing is in unscaled units
+	g_drawScale = DpiScale() * g_uiScale;
+	SDL_RenderSetScale( g_ren, g_drawScale, g_drawScale );
+	if ( g_picScale != g_drawScale ) LoadPics( g_drawScale );
+	int winW = ( int )( outW / g_drawScale ), winH = ( int )( outH / g_drawScale );   // drawing is in 96-DPI units
 	g_hits.clear();
 	SDL_SetRenderDrawBlendMode( g_ren, SDL_BLENDMODE_BLEND );
 	SDL_SetRenderDrawColor( g_ren, kBg.r, kBg.g, kBg.b, 255 );
@@ -874,20 +889,53 @@ static BOOL CALLBACK FindSdlWindow( HWND h, LPARAM lp )
 
 static HWND HubHwnd()
 {
+	static HWND cached = nullptr;
+	if ( cached && IsWindow( cached ) ) return cached;
 	HWND h = nullptr;
 	EnumThreadWindows( GetCurrentThreadId(), FindSdlWindow, ( LPARAM )&h );
-	return h;
+	return cached = h;
 }
 
-static void SetUiScale( float s )
+// Monitor scaling for the hub window (1.0 at 100%, 1.5 at 150%...)
+static float DpiScale()
 {
-	g_uiScale = s;
-	SDL_RenderSetScale( g_ren, s, s );
+	typedef UINT ( WINAPI *GetDpiForWindow_fn )( HWND );
+	static GetDpiForWindow_fn fn = ( GetDpiForWindow_fn )GetProcAddress( GetModuleHandleW( L"user32.dll" ), "GetDpiForWindow" );
+	HWND h = HubHwnd();
+	UINT dpi = fn && h ? fn( h ) : 0;
+	return dpi ? dpi / 96.0f : 1.0f;
+}
+
+// Frame size around a client area, at the window's DPI
+static void FrameSize( HWND h, int *fw, int *fh )
+{
+	typedef BOOL ( WINAPI *AdjustForDpi_fn )( RECT *, DWORD, BOOL, DWORD, UINT );
+	static AdjustForDpi_fn fn = ( AdjustForDpi_fn )GetProcAddress( GetModuleHandleW( L"user32.dll" ), "AdjustWindowRectExForDpi" );
+	RECT r = { 0, 0, 100, 100 };
+	DWORD style = ( DWORD )GetWindowLongW( h, GWL_STYLE ), ex = ( DWORD )GetWindowLongW( h, GWL_EXSTYLE );
+	if ( fn ) fn( &r, style, FALSE, ex, ( UINT )lroundf( DpiScale() * 96 ) );
+	else AdjustWindowRectEx( &r, style, FALSE, ex );
+	*fw = ( r.right - r.left ) - 100;
+	*fh = ( r.bottom - r.top ) - 100;
+}
+
+static void SetUiScale( float s ) { g_uiScale = s; }
+
+// A free (not anchored) window: 1320x760 at 100%, scaled for the monitor, centred
+static void PlaceFree( HWND h, const RECT &work )
+{
+	float dpi = DpiScale();
+	int workW = work.right - work.left, workH = work.bottom - work.top;
+	int fw, fh;
+	FrameSize( h, &fw, &fh );
+	SDL_SetWindowMinimumSize( g_window, ( int )( 470 * dpi ), ( int )( 420 * dpi ) );
+	int ow = std::min( ( int )( 1320 * dpi ) + fw, workW ), oh = std::min( ( int )( 760 * dpi ) + fh, workH );
+	SetWindowPos( h, nullptr, work.left + ( workW - ow ) / 2, work.top + ( workH - oh ) / 2, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE );
 }
 
 // Sizes and places the window for the anchor chosen on the Settings page.
 // Called when the anchor changes, when a pad comes or goes, and when the window is shown.
-static void ApplyAnchor()
+static void ApplyAnchor( bool startup )
 {
 	HWND h = HubHwnd();
 	std::string key = g_hub.Setting( "anchor", "none" );
@@ -902,28 +950,25 @@ static void ApplyAnchor()
 
 	if ( a == kAnchorNone )
 	{
-		if ( g_layout == LAYOUT_GRID ) return;
-		// back to a normal free window
+		if ( g_layout == LAYOUT_GRID && !startup ) return;
+		// a normal free window
 		g_layout = LAYOUT_GRID;
 		SetUiScale( 1.0f );
-		SDL_SetWindowMinimumSize( g_window, 470, 420 );
-		RECT r = { 0, 0, std::min( 1320, workW ), std::min( 760, workH ) };
-		AdjustWindowRectEx( &r, ( DWORD )GetWindowLongW( h, GWL_STYLE ), FALSE, ( DWORD )GetWindowLongW( h, GWL_EXSTYLE ) );
-		int ow = std::min( ( int )( r.right - r.left ), workW ), oh = std::min( ( int )( r.bottom - r.top ), workH );
-		SetWindowPos( h, nullptr, work.left + ( workW - ow ) / 2, work.top + ( workH - oh ) / 2, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE );
+		PlaceFree( h, work );
 		g_scroll = 0;
 		return;
 	}
 
 	if ( IsWindowVisible( h ) && IsZoomed( h ) ) ShowWindow( h, SW_RESTORE );
-	RECT fr = { 0, 0, 100, 100 };
-	AdjustWindowRectEx( &fr, ( DWORD )GetWindowLongW( h, GWL_STYLE ), FALSE, ( DWORD )GetWindowLongW( h, GWL_EXSTYLE ) );
-	int fw = ( fr.right - fr.left ) - 100, fh = ( fr.bottom - fr.top ) - 100;
+	int fw, fh;
+	FrameSize( h, &fw, &fh );
 	int availW = workW - fw, availH = workH - fh;
 
+	// window pixels per layout unit at 100% fit
+	float dpi = DpiScale();
 	int n = std::max( 1, ( int )g_hub.pads.size() );
-	int rowW = std::max( kMinW, kGap + n * ( kCardW + kGap ) ), rowH = kHeaderH + kCardH + 2 * kGap;
-	int colW = std::max( kMinW, kCardW + 2 * kGap ), colH = kHeaderH + kGap + n * ( kCardH + kGap );
+	int rowW = ( int )( std::max( kMinW, kGap + n * ( kCardW + kGap ) ) * dpi ), rowH = ( int )( ( kHeaderH + kCardH + 2 * kGap ) * dpi );
+	int colW = ( int )( std::max( kMinW, kCardW + 2 * kGap ) * dpi ), colH = ( int )( ( kHeaderH + kGap + n * ( kCardH + kGap ) ) * dpi );
 	float rowS = std::min( { 1.0f, ( float )availW / rowW, ( float )availH / rowH } );
 	float colS = std::min( { 1.0f, ( float )availH / colH, ( float )availW / colW } );
 	const AnchorDef &d = kAnchors[ a ];
@@ -1088,6 +1133,22 @@ static HICON MakeIcon( const Image &img )
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
+// Pad pictures, scaled from the PNGs straight to the size they are drawn at
+static void LoadPics( float scale )
+{
+	g_picScale = scale;
+	std::wstring assets = ExeDir() + L"assets\\";
+	const wchar_t *files[ PIC_COUNT ] = { L"xbox360.png", L"ps4.png", L"ps5.png", L"xboxone.png" };
+	int w = std::max( 1, ( int )lroundf( kImgW * scale ) ), h = std::max( 1, ( int )lroundf( kImgH * scale ) );
+	for ( int i = 0; i < PIC_COUNT; ++i )
+	{
+		if ( g_pics[ i ] ) { SDL_DestroyTexture( g_pics[ i ] ); g_pics[ i ] = nullptr; }
+		Image img;
+		if ( LoadImageFile( assets + files[ i ], w, h, img ) ) g_pics[ i ] = MakeTexture( img.px.data(), img.w, img.h );
+		else Log( "Missing picture %ls", files[ i ] );
+	}
+}
+
 static void ShowHub()
 {
 	SDL_ShowWindow( g_window );
@@ -1146,7 +1207,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	SDL_SetHint( "SDL_VIDEO_ALLOW_SCREENSAVER", "1" );
 	SDL_SetHint( "SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0" );
 	SDL_SetHint( "SDL_RENDER_SCALE_QUALITY", "1" );
-	SDL_SetHint( "SDL_WINDOWS_DPI_AWARENESS", "unaware" );
+	SDL_SetHint( "SDL_WINDOWS_DPI_AWARENESS", "permonitorv2" );   // draw at the monitor's real resolution, not stretched by Windows
 	if ( SDL_Init( SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER ) != 0 )
 	{
 		Log( "SDL_Init failed: %s", SDL_GetError() );
@@ -1174,13 +1235,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 
 	// pictures
 	std::wstring assets = ExeDir() + L"assets\\";
-	const wchar_t *files[ PIC_COUNT ] = { L"xbox360.png", L"ps4.png", L"ps5.png", L"xboxone.png" };
-	for ( int i = 0; i < PIC_COUNT; ++i )
-	{
-		Image img;
-		if ( LoadImageFile( assets + files[ i ], kImgW, kImgH, img ) ) g_pics[ i ] = MakeTexture( img.px.data(), img.w, img.h );
-		else Log( "Missing picture %ls", files[ i ] );
-	}
+	LoadPics( DpiScale() );
 	Image iconImg;
 	if ( LoadImageFile( assets + L"ps5.png", 32, 24, iconImg ) )
 	{
@@ -1222,7 +1277,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	g_msgWnd = CreateWindowExW( WS_EX_TOOLWINDOW, kMsgClass, L"Pad Hub", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr );
 	g_taskbarCreated = RegisterWindowMessageW( L"TaskbarCreated" );
 	AddTrayIcon();
-	ApplyAnchor();
+	ApplyAnchor( true );
 
 	Uint32 lastDraw = 0, lastTip = 0;
 	size_t lastPadCount = g_hub.pads.size();

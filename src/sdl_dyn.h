@@ -23,6 +23,7 @@ typedef Sint32 SDL_JoystickID;
 
 struct SDL_Rect { int x, y, w, h; };
 struct SDL_FPoint { float x, y; };
+struct SDL_FRect { float x, y, w, h; };
 struct SDL_Color { Uint8 r, g, b, a; };
 struct SDL_Vertex { SDL_FPoint position; SDL_Color color; SDL_FPoint tex_coord; };
 struct SDL_JoystickGUID { Uint8 data[16]; };
@@ -101,6 +102,7 @@ enum
 	X( SDL_RenderFillRect, int, ( SDL_Renderer *, const SDL_Rect * ), 1 ) \
 	X( SDL_RenderDrawRect, int, ( SDL_Renderer *, const SDL_Rect * ), 1 ) \
 	X( SDL_RenderCopy, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Rect *, const SDL_Rect * ), 1 ) \
+	X( SDL_RenderCopyF, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Rect *, const SDL_FRect * ), 1 ) \
 	X( SDL_RenderGeometry, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Vertex *, int, const int *, int ), 1 ) \
 	X( SDL_RenderSetClipRect, int, ( SDL_Renderer *, const SDL_Rect * ), 1 ) \
 	X( SDL_RenderSetScale, int, ( SDL_Renderer *, float, float ), 1 ) \
