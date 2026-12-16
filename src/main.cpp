@@ -1097,6 +1097,7 @@ static LRESULT CALLBACK MsgWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 		return 0;
 	}
 	if ( msg == WM_SHOWHUB ) { g_wantShow = true; return 0; }
+	if ( msg == WM_CLOSE ) { g_running = false; return 0; }   // e.g. taskkill or an installer: quit properly (pads off) instead of being killed
 	if ( msg == WM_QUERYENDSESSION ) return TRUE;
 	if ( msg == WM_ENDSESSION ) { if ( wp ) g_running = false; return 0; }
 	if ( g_taskbarCreated && msg == g_taskbarCreated ) { AddTrayIcon(); return 0; }
