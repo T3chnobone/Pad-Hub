@@ -22,6 +22,13 @@ controller, lobby, profile, score and menu information with any game or tool tha
   (Steam `.url` shortcuts are matched by app id); the hub looks the game up on the Steam store and
   caches its name, developer, year, description and cover art (`games.json`, `library\`). Click a
   game to start it.
+  Adding a game asks you to pick its name (folder, exe or file details, or type your own) and
+  then its Steam entry (or search for something else, or none). Right-click a game (or press B on
+  it) for **Launch**, **Scrape** (pick the name and Steam entry again) and **Remove**.
+- **Pads in the Full interface:** while Pad Hub has focus, the d-pad or left stick moves around the
+  library, A launches, B opens a game's options; hints for the face buttons show bottom right. In
+  full screen (button top right, or F11) typing uses an on-screen keyboard you can drive with the pad
+  (A type, B delete, X space, Y done).
 - **Settings** page: pin the window to any screen corner, the top, bottom, left or right edge, or leave
   it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
   fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.

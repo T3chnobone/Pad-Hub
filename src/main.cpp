@@ -315,7 +315,7 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
 static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
@@ -852,11 +852,84 @@ static CoverTex &Cover( const LibGame &g )
 	return g_covers[ g.image ] = c;
 }
 
-static std::wstring g_addPath;              // game being added
-static int g_addStep = 0;                   // 0 closed, 1 pick name, 2 pick Steam entry
+// ---------------------------------------------------------------------------
+// Adding / scraping a game: pick a name (or type one), then a Steam entry (or search
+// for something else, or none). In full screen everything here works with a pad, and
+// typing uses an on-screen keyboard.
+// ---------------------------------------------------------------------------
+static std::wstring g_addPath;              // game being added or scraped
+static int g_addStep = 0;                   // 0 closed, 1 pick name, 2 pick Steam entry, 3 typing
+static int g_addEdit = -1;                  // library index being scraped again, -1 for a new game
 static std::vector<std::string> g_addNames;
-static std::string g_addName;
-static int g_addAppId = 0;                  // from a Steam .url shortcut
+static std::string g_addName;               // the name picked
+static std::string g_searchTerm;            // what Steam was searched for (the name, or typed)
+static int g_addAppId = 0;                  // from a Steam .url shortcut (new games only)
+static int g_typeFor = 0;                   // typing: 0 the name, 1 a Steam search
+static std::string g_typeText;
+static bool g_typeShift = true;
+static int g_menuGame = -1;                 // game options menu open for this library index
+static bool g_padNav = false;               // last input came from a pad: show the focus ring
+struct FocusKey { int kind = -1, arg = 0, arg2 = 0; };
+static FocusKey g_focus;
+
+static void CloseAdd() { g_addStep = 0; SDL_StopTextInput(); }
+
+static void FinishAdd( int appid )
+{
+	if ( g_addEdit >= 0 ) Library::Update( g_addEdit, g_addName, appid );
+	else Library::Add( g_addPath, g_addName, appid );
+	CloseAdd();
+}
+
+static void SearchSteamFor( const std::string &term )
+{
+	g_searchTerm = term;
+	Library::Search( term );
+	g_addStep = 2;
+}
+
+static void StartTyping( int forWhat, const std::string &init )
+{
+	g_typeFor = forWhat;
+	g_typeText = init;
+	g_typeShift = init.empty();
+	g_addStep = 3;
+	SDL_StartTextInput();
+}
+
+static void FinishTyping()
+{
+	std::string t = g_typeText;
+	while ( !t.empty() && t.back() == ' ' ) t.pop_back();
+	while ( !t.empty() && t.front() == ' ' ) t.erase( 0, 1 );
+	if ( t.empty() ) return;
+	SDL_StopTextInput();
+	if ( g_typeFor == 0 )
+	{
+		g_addName = t;
+		if ( g_addAppId ) FinishAdd( g_addAppId );
+		else SearchSteamFor( t );
+	}
+	else SearchSteamFor( t );
+}
+
+static void TypeBack()   // leave typing without using it
+{
+	SDL_StopTextInput();
+	g_addStep = g_typeFor == 0 ? 1 : 2;
+}
+
+static void TypeChar( const std::string &c )
+{
+	if ( g_typeText.size() >= 60 ) return;
+	g_typeText += c;
+}
+
+static void TypeBackspace()
+{
+	if ( g_typeText.empty() ) return;
+	do g_typeText.pop_back(); while ( !g_typeText.empty() && ( g_typeText.back() & 0xC0 ) == 0x80 );
+}
 
 static void AddGameDialog()
 {
@@ -869,70 +942,306 @@ static void AddGameDialog()
 	ofn.lpstrTitle = L"Add a game to Pad Hub";
 	ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR;
 	if ( !GetOpenFileNameW( &ofn ) ) return;
+	g_addEdit = -1;
 	g_addPath = file;
 	g_addNames = Library::NameOptions( file, &g_addAppId );
 	g_addStep = 1;
 }
 
-// Two steps after picking a file: choose the game's name, then its Steam entry (or none)
+// "Scrape" from the game options menu: pick the name and Steam entry again
+static void StartScrape( int i )
+{
+	auto &games = Library::Games();
+	if ( i < 0 || i >= ( int )games.size() ) return;
+	int urlId = 0;
+	g_addEdit = i;
+	g_addPath = Widen( games[ i ].path );
+	g_addNames = Library::NameOptions( g_addPath, &urlId );
+	g_addAppId = 0;   // let the user re-pick the Steam entry
+	auto same = [ & ]( const std::string &n ) { return _stricmp( n.c_str(), games[ i ].name.c_str() ) == 0; };
+	if ( std::none_of( g_addNames.begin(), g_addNames.end(), same ) ) g_addNames.insert( g_addNames.begin(), games[ i ].name );
+	g_addStep = 1;
+}
+
+static void PanelButton( const SDL_Rect &r, const std::string &label, HitKind kind, int arg, bool bold = true, int arg2 = 0 )
+{
+	FillRound( r.x, r.y, r.w, r.h, 10, Hover( r ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
+	UIText( label, r.x + 14, r.y + ( r.h - 18 ) / 2, 15, bold, kText, 0, r.w - 28 );
+	g_hits.push_back( { r, kind, "", arg, arg2 } );
+}
+
+// On-screen keyboard rows; the last row is Shift, Space, Delete, Done
+static const char *kKeyRows[ 4 ] = { "1234567890", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM-.:" };
+enum { KEY_CHAR, KEY_SPACE, KEY_DEL, KEY_SHIFT, KEY_DONE };
+
+static void DrawKeyboard( int x, int y )
+{
+	const int kw = 40, kh = 38, gap = 6;
+	for ( int r = 0; r < 4; ++r )
+		for ( int c = 0; kKeyRows[ r ][ c ]; ++c )
+		{
+			char ch = kKeyRows[ r ][ c ];
+			if ( !g_typeShift && ch >= 'A' && ch <= 'Z' ) ch = ( char )( ch - 'A' + 'a' );
+			SDL_Rect k = { x + c * ( kw + gap ), y + r * ( kh + gap ), kw, kh };
+			FillRound( k.x, k.y, k.w, k.h, 8, Hover( k ) ? Rgba( 70, 78, 98 ) : Rgba( 48, 53, 68 ) );
+			UIText( std::string( 1, ch ), k.x + kw / 2, k.y + 9, 16, true, kText, 1 );
+			g_hits.push_back( { k, HIT_KEY, "", ( unsigned char )ch, KEY_CHAR } );
+		}
+	int ry = y + 4 * ( kh + gap );
+	struct { const char *label; int w, kind; } last[] = { { "Shift", 2, KEY_SHIFT }, { "Space", 4, KEY_SPACE }, { "Delete", 2, KEY_DEL }, { "Done", 2, KEY_DONE } };
+	int kx = x;
+	for ( auto &l : last )
+	{
+		SDL_Rect k = { kx, ry, l.w * kw + ( l.w - 1 ) * gap, kh };
+		bool on = l.kind == KEY_SHIFT && g_typeShift;
+		SDL_Color bg = l.kind == KEY_DONE ? kAccent : on ? Rgba( 90, 100, 130 ) : Hover( k ) ? Rgba( 70, 78, 98 ) : Rgba( 48, 53, 68 );
+		FillRound( k.x, k.y, k.w, k.h, 8, bg );
+		UIText( l.label, k.x + k.w / 2, k.y + 10, 14, true, l.kind == KEY_DONE ? Rgba( 10, 30, 14 ) : kText, 1 );
+		g_hits.push_back( { k, HIT_KEY, "", 0, l.kind } );
+		kx += k.w + gap;
+	}
+}
+
+static void PressKey( int ch, int kind )
+{
+	switch ( kind )
+	{
+	case KEY_CHAR: TypeChar( std::string( 1, ( char )ch ) ); if ( g_typeShift && isalpha( ch ) ) g_typeShift = false; break;
+	case KEY_SPACE: TypeChar( " " ); g_typeShift = true; break;
+	case KEY_DEL: TypeBackspace(); break;
+	case KEY_SHIFT: g_typeShift = !g_typeShift; break;
+	case KEY_DONE: FinishTyping(); break;
+	}
+}
+
 static void DrawAddPicker( int winW, int winH )
 {
 	g_hits.clear();   // only the picker is clickable while it's open
 	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
-	const int w = std::min( 460, winW - 32 );
+	bool osk = g_fullscreen || g_padNav;
+	const int w = std::min( g_addStep == 3 && osk ? 500 : 460, winW - 32 );
 	std::vector<std::pair<int, std::string>> steam;
 	bool done = g_addStep == 2 ? Library::SearchResults( steam ) : false;
-	int rows = g_addStep == 1 ? ( int )g_addNames.size() : ( int )steam.size() + 1;
-	int h = 110 + rows * 40 + 50;
+	int rows = g_addStep == 1 ? ( int )g_addNames.size() + 1 : g_addStep == 2 ? ( int )steam.size() + 2 : 0;
+	int h = g_addStep == 3 ? ( osk ? 110 + 60 + 5 * 44 + 60 : 110 + 60 + 50 ) : 110 + rows * 40 + 50;
 	int x = ( winW - w ) / 2, y = std::max( 16, ( winH - h ) / 2 );
 	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
 	int cy = y + 18;
+	const char *verb = g_addEdit >= 0 ? "Scrape" : "Add";
 	if ( g_addStep == 1 )
 	{
-		UIText( "What's this game called?", x + 20, cy, 19, true, kText, 0, w - 40 );
+		UIText( std::string( verb ) + ": what's this game called?", x + 20, cy, 19, true, kText, 0, w - 40 );
 		UIText( "Pick a name from the game's folder, exe or file details.", x + 20, cy + 30, 13, false, kMuted, 0, w - 40 );
 		cy += 64;
-		for ( size_t i = 0; i < g_addNames.size(); ++i )
+		for ( size_t i = 0; i < g_addNames.size(); ++i, cy += 40 ) PanelButton( { x + 20, cy, w - 40, 34 }, g_addNames[ i ], HIT_PICKNAME, ( int )i );
+		PanelButton( { x + 20, cy, w - 40, 34 }, "Type your own name...", HIT_PICKNAME, -2, false );
+	}
+	else if ( g_addStep == 2 )
+	{
+		UIText( "Which Steam game is it?", x + 20, cy, 19, true, kText, 0, w - 40 );
+		std::string note = !done ? "Searching Steam for \"" + g_searchTerm + "\"..." : steam.empty() ? "Steam has nothing called \"" + g_searchTerm + "\"." : "Steam results for \"" + g_searchTerm + "\". The name stays \"" + g_addName + "\".";
+		UIText( note, x + 20, cy + 30, 13, false, kMuted, 0, w - 40 );
+		cy += 64;
+		for ( size_t i = 0; i < steam.size(); ++i, cy += 40 )
 		{
 			SDL_Rect r = { x + 20, cy, w - 40, 34 };
-			FillRound( r.x, r.y, r.w, r.h, 10, Hover( r ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
-			UIText( g_addNames[ i ], r.x + 14, r.y + 8, 15, true, kText, 0, r.w - 28 );
-			g_hits.push_back( { r, HIT_PICKNAME, "", ( int )i } );
-			cy += 40;
+			PanelButton( r, steam[ i ].second, HIT_PICKSTEAM, ( int )i );
+			UIText( "app " + std::to_string( steam[ i ].first ), r.x + r.w - 14, r.y + 10, 12, false, kMuted, 2 );
 		}
+		PanelButton( { x + 20, cy, w - 40, 34 }, "Search Steam for something else...", HIT_PICKSTEAM, -2, false );
+		cy += 40;
+		PanelButton( { x + 20, cy, w - 40, 34 }, "None of these (no cover or details)", HIT_PICKSTEAM, -1, false );
 	}
 	else
 	{
-		UIText( "Which Steam game is it?", x + 20, cy, 19, true, kText, 0, w - 40 );
-		std::string note = !done ? "Searching Steam for \"" + g_addName + "\"..." : steam.empty() ? "Steam has nothing called \"" + g_addName + "\"." : "Steam results for \"" + g_addName + "\". The name stays as you picked it.";
-		UIText( note, x + 20, cy + 30, 13, false, kMuted, 0, w - 40 );
-		cy += 64;
-		for ( size_t i = 0; i < steam.size(); ++i )
-		{
-			SDL_Rect r = { x + 20, cy, w - 40, 34 };
-			FillRound( r.x, r.y, r.w, r.h, 10, Hover( r ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
-			UIText( steam[ i ].second, r.x + 14, r.y + 8, 15, true, kText, 0, r.w - 110 );
-			UIText( "app " + std::to_string( steam[ i ].first ), r.x + r.w - 14, r.y + 10, 12, false, kMuted, 2 );
-			g_hits.push_back( { r, HIT_PICKSTEAM, "", ( int )i } );
-			cy += 40;
-		}
-		SDL_Rect none = { x + 20, cy, w - 40, 34 };
-		FillRound( none.x, none.y, none.w, none.h, 10, Hover( none ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
-		UIText( "None of these (no cover or details)", none.x + 14, none.y + 8, 15, false, kText, 0, none.w - 28 );
-		g_hits.push_back( { none, HIT_PICKSTEAM, "", -1 } );
+		UIText( g_typeFor == 0 ? "Type the game's name" : "Search Steam for", x + 20, cy, 19, true, kText, 0, w - 40 );
 		cy += 40;
+		SDL_Rect box = { x + 20, cy, w - 40, 40 };
+		FillRound( box.x, box.y, box.w, box.h, 8, Rgba( 18, 20, 26 ) );
+		int tw = UIText( g_typeText, box.x + 12, box.y + 10, 17, true, kText, 0, box.w - 30 );
+		if ( ( SDL_GetTicks() / 500 ) % 2 == 0 ) Fill( box.x + 14 + tw, box.y + 10, 2, 21, kText );
+		cy += 56;
+		if ( osk ) DrawKeyboard( x + ( w - ( 10 * 46 - 6 ) ) / 2, cy );
+		else
+		{
+			UIText( "Press Enter when done.", x + 20, cy, 13, false, kMuted, 0, w - 40 );
+			SDL_Rect ok = { x + w - 110, y + h - 46, 90, 30 };
+			FillRound( ok.x, ok.y, ok.w, ok.h, 15, Hover( ok ) ? Rgba( 70, 170, 100 ) : kAccent );
+			UIText( "Done", ok.x + ok.w / 2, ok.y + 6, 14, true, Rgba( 10, 30, 14 ), 1 );
+			g_hits.push_back( { ok, HIT_KEY, "", 0, KEY_DONE } );
+		}
 	}
-	SDL_Rect cancel = { x + w - 110, y + h - 46, 90, 30 };
-	FillRound( cancel.x, cancel.y, cancel.w, cancel.h, 15, Hover( cancel ) ? kCardHi : Rgba( 44, 48, 60 ) );
-	UIText( "Cancel", cancel.x + cancel.w / 2, cancel.y + 6, 14, true, kText, 1 );
-	g_hits.push_back( { cancel, HIT_PICKCANCEL, "", 0 } );
-	if ( g_addStep == 2 )
+	// Back (to the step before) and Cancel
+	if ( g_addStep >= 2 )
 	{
 		SDL_Rect back = { x + 20, y + h - 46, 80, 30 };
 		FillRound( back.x, back.y, back.w, back.h, 15, Hover( back ) ? kCardHi : Rgba( 44, 48, 60 ) );
 		UIText( "Back", back.x + back.w / 2, back.y + 6, 14, true, kText, 1 );
 		g_hits.push_back( { back, HIT_PICKBACK, "", 0 } );
 	}
+	if ( g_addStep != 3 || osk )
+	{
+		SDL_Rect cancel = { x + w - 110, y + h - 46, 90, 30 };
+		FillRound( cancel.x, cancel.y, cancel.w, cancel.h, 15, Hover( cancel ) ? kCardHi : Rgba( 44, 48, 60 ) );
+		UIText( "Cancel", cancel.x + cancel.w / 2, cancel.y + 6, 14, true, kText, 1 );
+		g_hits.push_back( { cancel, HIT_PICKCANCEL, "", 0 } );
+	}
+}
+
+// Game options (B on a game, or right-click): Launch, Scrape, Remove
+static void DrawGameMenu( int winW, int winH )
+{
+	auto &games = Library::Games();
+	if ( g_menuGame < 0 || g_menuGame >= ( int )games.size() ) { g_menuGame = -1; return; }
+	g_hits.clear();
+	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
+	int w = std::min( 360, winW - 32 ), h = 70 + 4 * 42 + 10;
+	int x = ( winW - w ) / 2, y = ( winH - h ) / 2;
+	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
+	UIText( games[ g_menuGame ].name, x + 20, y + 18, 19, true, kText, 0, w - 40 );
+	static const char *items[ 4 ] = { "Launch", "Scrape (pick name and Steam entry again)", "Remove from library", "Close" };
+	for ( int i = 0; i < 4; ++i ) PanelButton( { x + 20, y + 60 + i * 42, w - 40, 36 }, items[ i ], HIT_GMENU, i, i == 0 );
+}
+
+// Face-button hints, bottom right: a diamond of four dots with the button's position lit
+// (bottom = A / Cross, right = B / Circle, left = X / Square, top = Y / Triangle).
+static void DrawHints( int winW, int winH, const std::vector<std::pair<int, std::string>> &hints )
+{
+	int x = winW - 20, y = winH - 40;
+	for ( int i = ( int )hints.size() - 1; i >= 0; --i )
+	{
+		const std::string &label = hints[ i ].second;
+		int tw = TextWidth( label, 15, true );
+		x -= tw;
+		UIText( label, x, y + 4, 15, true, kText );
+		x -= 34;
+		static const int dx[ 4 ] = { 0, 9, -9, 0 }, dy[ 4 ] = { 9, 0, 0, -9 };   // bottom, right, left, top
+		static const SDL_Color lit[ 4 ] = { Rgba( 92, 200, 120 ), Rgba( 230, 90, 80 ), Rgba( 80, 140, 240 ), Rgba( 240, 200, 70 ) };
+		float cx = ( float )( x + 13 ), cy = ( float )( y + 13 );
+		FillArc( cx, cy, 0, 17, 0, 360, Rgba( 0, 0, 0, 150 ), Rgba( 0, 0, 0, 150 ) );
+		for ( int b = 0; b < 4; ++b )
+		{
+			bool on = b == hints[ i ].first;
+			FillArc( cx + dx[ b ], cy + dy[ b ], 0, on ? 5.5f : 3.5f, 0, 360, on ? lit[ b ] : Rgba( 120, 126, 140 ), on ? lit[ b ] : Rgba( 120, 126, 140 ) );
+		}
+		x -= 24;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Pad navigation (Full interface, Home page, while Pad Hub has focus)
+// ---------------------------------------------------------------------------
+static bool NavActive() { return g_uiMode == UI_FULL && g_tab == 0; }
+
+static bool Navigable( const Hit &h )
+{
+	if ( g_addStep || g_menuGame >= 0 ) return true;   // everything in an open panel
+	return h.kind == HIT_GADD || h.kind == HIT_GLAUNCH;
+}
+
+static int FocusIndex()
+{
+	for ( size_t i = 0; i < g_hits.size(); ++i )
+		if ( Navigable( g_hits[ i ] ) && g_hits[ i ].kind == g_focus.kind && g_hits[ i ].arg == g_focus.arg && g_hits[ i ].arg2 == g_focus.arg2 ) return ( int )i;
+	return -1;
+}
+
+static void FocusOn( const Hit &h ) { g_focus.kind = h.kind; g_focus.arg = h.arg; g_focus.arg2 = h.arg2; }
+
+static bool FocusFirst()
+{
+	for ( auto &h : g_hits ) if ( Navigable( h ) ) { FocusOn( h ); return true; }
+	return false;
+}
+
+static void MoveFocus( int dx, int dy )
+{
+	int cur = FocusIndex();
+	if ( cur < 0 ) { FocusFirst(); return; }
+	const SDL_Rect &c = g_hits[ cur ].r;
+	float cx = c.x + c.w / 2.0f, cy = c.y + c.h / 2.0f;
+	int best = -1;
+	float bestScore = 1e9f;
+	for ( size_t i = 0; i < g_hits.size(); ++i )
+	{
+		if ( ( int )i == cur || !Navigable( g_hits[ i ] ) ) continue;
+		const SDL_Rect &r = g_hits[ i ].r;
+		float ex = r.x + r.w / 2.0f - cx, ey = r.y + r.h / 2.0f - cy;
+		float along = dx ? ex * dx : ey * dy, across = fabsf( dx ? ey : ex );
+		if ( along <= 1 ) continue;
+		float score = along + across * 2.5f;
+		if ( score < bestScore ) { bestScore = score; best = ( int )i; }
+	}
+	if ( best >= 0 ) FocusOn( g_hits[ best ] );
+}
+
+static void OnMouseDown( int mx, int my );
+static void ActivateFocus()
+{
+	int cur = FocusIndex();
+	if ( cur < 0 ) { FocusFirst(); return; }
+	const SDL_Rect r = g_hits[ cur ].r;
+	OnMouseDown( r.x + r.w / 2, r.y + r.h / 2 );
+}
+
+// SDL buttons: 0 A (bottom), 1 B (right), 2 X (left), 3 Y (top), 6 Start, 11-14 d-pad
+static void PadButton( int b )
+{
+	g_padNav = true;
+	g_mouseX = g_mouseY = -1;   // no mouse hover while the pad drives
+	if ( b == 11 ) MoveFocus( 0, -1 );
+	else if ( b == 12 ) MoveFocus( 0, 1 );
+	else if ( b == 13 ) MoveFocus( -1, 0 );
+	else if ( b == 14 ) MoveFocus( 1, 0 );
+	else if ( b == 0 ) ActivateFocus();
+	else if ( g_addStep == 3 )
+	{
+		if ( b == 1 ) { if ( g_typeText.empty() ) TypeBack(); else TypeBackspace(); }
+		else if ( b == 2 ) PressKey( 0, KEY_SPACE );
+		else if ( b == 3 || b == 6 ) FinishTyping();
+	}
+	else if ( b == 1 )
+	{
+		if ( g_addStep == 2 ) g_addStep = 1;
+		else if ( g_addStep == 1 ) CloseAdd();
+		else if ( g_menuGame >= 0 ) g_menuGame = -1;
+		else
+		{
+			int cur = FocusIndex();
+			if ( cur >= 0 && g_hits[ cur ].kind == HIT_GLAUNCH ) g_menuGame = g_hits[ cur ].arg;
+		}
+	}
+}
+
+// Focus ring and button hints, drawn last
+static void DrawPadOverlay( int winW, int winH )
+{
+	if ( !NavActive() ) return;
+	if ( g_padNav )
+	{
+		int cur = FocusIndex();
+		if ( cur < 0 && FocusFirst() ) cur = FocusIndex();
+		if ( cur >= 0 )
+		{
+			SDL_Rect r = g_hits[ cur ].r;
+			SDL_Color c = Rgba( 120, 220, 255 );
+			Fill( r.x - 4, r.y - 4, r.w + 8, 3, c );
+			Fill( r.x - 4, r.y + r.h + 1, r.w + 8, 3, c );
+			Fill( r.x - 4, r.y - 4, 3, r.h + 8, c );
+			Fill( r.x + r.w + 1, r.y - 4, 3, r.h + 8, c );
+		}
+	}
+	if ( !g_fullscreen && !g_padNav ) return;
+	std::vector<std::pair<int, std::string>> hints;
+	if ( g_addStep == 3 ) hints = { { 0, "Type" }, { 1, "Delete" }, { 2, "Space" }, { 3, "Done" } };
+	else if ( g_addStep || g_menuGame >= 0 ) hints = { { 0, "Select" }, { 1, "Back" } };
+	else
+	{
+		int cur = FocusIndex();
+		bool onAdd = cur >= 0 && g_hits[ cur ].kind == HIT_GADD;
+		hints = onAdd ? std::vector<std::pair<int, std::string>>{ { 0, "Add game" } } : std::vector<std::pair<int, std::string>>{ { 0, "Launch" }, { 1, "Options" } };
+	}
+	DrawHints( winW, winH, hints );
 }
 
 static std::string Initials( const std::string &name )
@@ -1053,6 +1362,8 @@ static void DrawHome( int winW, int winH, Uint32 now )
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
 	DrawHeader( winW );
 	if ( g_addStep ) DrawAddPicker( winW, winH );
+	else if ( g_menuGame >= 0 ) DrawGameMenu( winW, winH );
+	DrawPadOverlay( winW, winH );
 }
 
 // Card and header sizes for the interface size picked in Settings
@@ -1166,20 +1477,31 @@ static void OnMouseDown( int mx, int my )
 		case HIT_GADD: AddGameDialog(); return;
 		case HIT_FULLSCREEN: ToggleFullscreen(); return;
 		case HIT_PICKNAME:
+			if ( h.arg == -2 ) { StartTyping( 0, "" ); return; }
 			g_addName = g_addNames[ h.arg ];
-			if ( g_addAppId ) { Library::Add( g_addPath, g_addName, g_addAppId ); g_addStep = 0; }   // Steam shortcut: id known
-			else { Library::Search( g_addName ); g_addStep = 2; }
+			if ( g_addAppId ) FinishAdd( g_addAppId );   // Steam shortcut: id known
+			else SearchSteamFor( g_addName );
 			return;
 		case HIT_PICKSTEAM:
 		{
+			if ( h.arg == -2 ) { StartTyping( 1, g_addName ); return; }
 			std::vector<std::pair<int, std::string>> steam;
 			Library::SearchResults( steam );
-			Library::Add( g_addPath, g_addName, h.arg >= 0 && h.arg < ( int )steam.size() ? steam[ h.arg ].first : 0 );
-			g_addStep = 0;
+			FinishAdd( h.arg >= 0 && h.arg < ( int )steam.size() ? steam[ h.arg ].first : 0 );
 			return;
 		}
-		case HIT_PICKBACK: g_addStep = 1; return;
-		case HIT_PICKCANCEL: g_addStep = 0; return;
+		case HIT_PICKBACK: if ( g_addStep == 3 ) TypeBack(); else g_addStep = 1; return;
+		case HIT_PICKCANCEL: CloseAdd(); return;
+		case HIT_KEY: PressKey( h.arg, h.arg2 ); return;
+		case HIT_GMENU:
+		{
+			int g = g_menuGame;
+			g_menuGame = -1;
+			if ( h.arg == 0 ) Library::Launch( g );
+			else if ( h.arg == 1 ) StartScrape( g );
+			else if ( h.arg == 2 ) Library::Remove( g );
+			return;
+		}
 		case HIT_GLAUNCH: Library::Launch( h.arg ); return;
 		case HIT_GDEL: Library::Remove( h.arg ); return;
 		case HIT_TOGGLE:
@@ -1676,23 +1998,53 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 			case SDL_MOUSEMOTION:
 				// window pixels -> layout units (SDL only converts these when a logical size is set)
 				g_mouseX = ( int )( e.motion.x / g_drawScale ); g_mouseY = ( int )( e.motion.y / g_drawScale );
+				g_padNav = false;
 				break;
 			case SDL_MOUSEBUTTONDOWN:
-				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( ( int )( e.button.x / g_drawScale ), ( int )( e.button.y / g_drawScale ) );
+			{
+				int mx = ( int )( e.button.x / g_drawScale ), my = ( int )( e.button.y / g_drawScale );
+				g_padNav = false;
+				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( mx, my );
+				else if ( e.button.button == 3 && !g_addStep && g_menuGame < 0 )   // right-click a game: its options
+					for ( auto &h : g_hits )
+						if ( h.kind == HIT_GLAUNCH && Inside( h.r, mx, my ) ) { g_menuGame = h.arg; break; }
 				break;
+			}
 			case SDL_MOUSEWHEEL:
 				if ( g_tab == 0 && g_layout == LAYOUT_ROW ) g_scroll += ( e.wheel.x - e.wheel.y ) * 60;   // the row scrolls sideways
 				else g_scroll -= e.wheel.y * 60;
 				break;
 			case SDL_CONTROLLERDEVICEADDED: g_hub.OnDeviceAdded( e.cdevice.which ); break;
 			case SDL_CONTROLLERDEVICEREMOVED: g_hub.OnDeviceRemoved( e.cdevice.which ); break;
-			case SDL_CONTROLLERBUTTONDOWN: g_hub.OnButton( e.cbutton.which ); break;
+			case SDL_CONTROLLERBUTTONDOWN:
+				g_hub.OnButton( e.cbutton.which );
+				// pads drive the Full home page only while Pad Hub is the focused window
+				if ( NavActive() && ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) ) PadButton( e.cbutton.button );
+				break;
+			case SDL_CONTROLLERAXISMOTION:
+				if ( e.caxis.axis <= 1 && NavActive() && ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) )
+				{
+					// left stick acts as a d-pad: one move each time it's pushed past half way
+					static int held[ 2 ] = {};
+					int dir = e.caxis.value > 16000 ? 1 : e.caxis.value < -16000 ? -1 : 0;
+					if ( dir && dir != held[ e.caxis.axis ] ) PadButton( e.caxis.axis == 0 ? ( dir < 0 ? 13 : 14 ) : ( dir < 0 ? 11 : 12 ) );
+					held[ e.caxis.axis ] = dir;
+				}
+				break;
 			case SDL_TEXTINPUT:
 				if ( g_editPerson >= 0 && g_editText.size() < 40 ) g_editText += e.text.text;
+				else if ( g_addStep == 3 ) TypeChar( e.text.text );
 				break;
 			case SDL_KEYDOWN:
 				if ( e.key.sym == 0x40000044 ) ToggleFullscreen();   // F11
-				else if ( e.key.sym == 27 && g_addStep ) g_addStep = 0;   // Esc closes the add-game picker
+				else if ( g_addStep == 3 )   // typing a name or search
+				{
+					if ( e.key.sym == 8 ) TypeBackspace();
+					else if ( e.key.sym == 13 || e.key.sym == 0x40000058 ) FinishTyping();
+					else if ( e.key.sym == 27 ) TypeBack();
+				}
+				else if ( e.key.sym == 27 && g_addStep ) CloseAdd();   // Esc closes the add-game picker
+				else if ( e.key.sym == 27 && g_menuGame >= 0 ) g_menuGame = -1;
 				else if ( e.key.sym == 27 && g_fullscreen && g_editPerson < 0 ) ToggleFullscreen();   // Esc leaves full screen
 				if ( g_editPerson >= 0 )
 				{

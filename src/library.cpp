@@ -376,6 +376,18 @@ void Library::Save()
 	fclose( f );
 }
 
+void Library::Update( int i, const std::string &name, int appid )
+{
+	if ( i < 0 || i >= ( int )s_games.size() ) return;
+	LibGame &g = s_games[ i ];
+	g.name = name;
+	g.appid = appid;
+	g.developer.clear(); g.year.clear(); g.about.clear(); g.image.clear(); g.cover = false;
+	g.looked = appid == 0;
+	Save();
+	if ( appid ) Queue( { g.path, g.name, appid } );
+}
+
 void Library::Remove( int i )
 {
 	if ( i < 0 || i >= ( int )s_games.size() ) return;

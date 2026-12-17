@@ -27,6 +27,7 @@ namespace Library
 	void Search( const std::string &name );                 // Steam store search, in the background
 	bool SearchResults( std::vector<std::pair<int, std::string>> &out );   // true once the search has finished
 	void Add( const std::wstring &path, const std::string &name, int appid );   // appid 0: no Steam details
+	void Update( int i, const std::string &name, int appid );   // re-scrape: new name / Steam entry
 	void Remove( int i );
 	void Launch( int i );
 	bool Poll();                            // applies finished lookups; true if anything changed
