@@ -6,6 +6,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #include <wincodec.h>
 #include <dwmapi.h>
 #include <math.h>
@@ -17,6 +18,7 @@
 #include "sdl_dyn.h"
 #include "hub.h"
 #include "log.h"
+#include "library.h"
 
 #pragma comment( lib, "windowscodecs.lib" )
 #pragma comment( lib, "ole32.lib" )
@@ -25,6 +27,7 @@
 #pragma comment( lib, "user32.lib" )
 #pragma comment( lib, "advapi32.lib" )
 #pragma comment( lib, "dwmapi.lib" )
+#pragma comment( lib, "comdlg32.lib" )
 
 static const wchar_t *kMsgClass = L"PadHubTrayWindow";
 static const UINT WM_TRAY = WM_APP + 1;
@@ -287,11 +290,18 @@ static const SDL_Color kMuted = Rgba( 150, 156, 172 );
 static const SDL_Color kAccent = Rgba( 92, 200, 120 );
 static const SDL_Color kWarn = Rgba( 240, 120, 100 );
 
-static const int kCardW = 260;
-static const int kCardH = 328;
-static const int kImgW = 236;
-static const int kImgH = 177;
-static const int kHeaderH = 64;
+// Interface size (Settings > Interface): Minimal shows small pad cards only; Pads adds
+// player details and the Players page; Full adds the Games page (launcher).
+enum UiMode { UI_MINIMAL, UI_PADS, UI_FULL };
+static int g_uiMode = UI_PADS;
+// small cards: Minimal, and the pads strip in Full (the library gets the space)
+static bool CompactCards() { return g_uiMode != UI_PADS; }
+// card and header sizes for the current interface size (set by ApplyUiMode)
+static int kCardW = 260;
+static int kCardH = 328;
+static int kImgW = 236;
+static int kImgH = 177;
+static int kHeaderH = 64;
 static const int kGap = 16;      // between cards and round the edges
 
 enum PicKind { PIC_X360, PIC_PS4, PIC_PS5, PIC_XONE, PIC_COUNT };
@@ -304,9 +314,9 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
-static int g_tab = 0;              // 0 controllers, 1 people, 2 settings
+static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
 static std::string g_editText;
 static std::vector<Hit> g_hits;
@@ -320,7 +330,7 @@ enum Layout { LAYOUT_GRID, LAYOUT_ROW, LAYOUT_COLUMN };
 static int g_layout = LAYOUT_GRID;
 static float g_uiScale = 1.0f;       // the whole window is drawn smaller when a row/column would not fit
 static float g_picScale = 0;         // g_drawScale the pad pictures were last loaded at
-static const int kMinW = 420;   // room for the title and all three tabs
+static int kMinW = 420;         // room for the title and the tabs (smaller in Minimal)
 static const float kMinScale = 0.6f; // below this text gets unreadable; scroll instead
 struct AnchorDef { const char *key, *label; int col, row; };
 static const AnchorDef kAnchors[ 9 ] = {
@@ -434,6 +444,36 @@ static void DrawLightBar( const Pad &p, int ix, int iy, float sx, float sy )
 	}
 }
 
+// One line under a card: the light bar colour, the 360 ring quadrant, or why there's no light
+static void DrawLightLine( const Pad &p, int lx, int ty, int w, int px )
+{
+	int chip = px + 3, off = chip + 8;
+	if ( p.hasLed || p.type == PADTYPE_PS4 || p.type == PADTYPE_PS5 )
+	{
+		Uint8 led[ 3 ];
+		bool dflt;
+		ShownLed( p, led, &dflt );
+		FillRound( lx, ty + 1, chip, chip, 4, Rgba( 90, 96, 112 ) );
+		FillRound( lx + 2, ty + 3, chip - 4, chip - 4, 3, Rgba( led[ 0 ], led[ 1 ], led[ 2 ] ) );
+		int lw = UIText( "Light bar: " + LedName( led ), lx + off, ty, px, true, kText, 0, w - off );
+		UIText( dflt ? "player default" : "set by game", lx + off + lw + 6, ty + 1, px - 1, false, kMuted, 0, w - off - 6 - lw );
+	}
+	else if ( p.type == PADTYPE_XBOX360 )
+	{
+		static const char *quad[ 4 ] = { "top left", "top right", "bottom left", "bottom right" };
+		int slot = p.xinputSlot;
+		DrawRing( ( float )( lx + chip / 2 ), ( float )( ty + chip / 2 + 1 ), chip * 0.3f, chip * 0.55f, slot, Rgba( 70, 74, 88 ) );
+		if ( slot >= 0 && slot < 4 )
+			UIText( "Ring: quadrant " + std::to_string( slot + 1 ) + " (" + quad[ slot ] + ")", lx + off, ty, px, true, kText, 0, w - off );
+		else
+			UIText( "Press a button to read its ring", lx + off, ty, px, false, kMuted, 0, w - off );
+	}
+	else if ( p.type == PADTYPE_XBOXONE )
+		UIText( "No player light; badge shows its slot", lx, ty, px - 1, false, kMuted, 0, w );
+	else
+		UIText( "No light the hub can show", lx, ty, px - 1, false, kMuted, 0, w );
+}
+
 static void DrawCard( Pad &p, int x, int y, Uint32 now )
 {
 	bool flash = p.lastPress && now - p.lastPress < 250;
@@ -442,7 +482,7 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 	FillRound( x, y, kCardW, kCardH, 10, kCard );
 
 	// picture
-	int ix = x + ( kCardW - kImgW ) / 2, iy = y + 10;
+	int ix = x + ( kCardW - kImgW ) / 2, iy = y + ( CompactCards() ? 8 : 10 );
 	SDL_Texture *pic = g_pics[ PicFor( p.type ) ];
 	if ( pic )
 	{
@@ -457,7 +497,7 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 	if ( p.type == PADTYPE_PS4 || p.type == PADTYPE_PS5 ) DrawLightBar( p, ix, iy, sx, sy );
 
 	// heading
-	int pad = 12, w = kCardW - 2 * pad;
+	int pad = CompactCards() ? 10 : 12, w = kCardW - 2 * pad;
 	int ty = iy + kImgH + 4;
 	const HubClient *who = nullptr;
 	const Json *lobby = g_hub.LobbyFor( p, &who );
@@ -468,11 +508,17 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 	int badgeW = 0;
 	if ( !badge.empty() )
 	{
-		badgeW = TextWidth( badge, 12, true ) + 14;
-		FillRound( x + kCardW - pad - badgeW, ty + 1, badgeW, 20, 10, lobby ? kAccent : Rgba( 70, 76, 92 ) );
-		UIText( badge, x + kCardW - pad - badgeW / 2, ty + 4, 12, true, lobby ? Rgba( 10, 30, 14 ) : kText, 1 );
+		int bpx = CompactCards() ? 11 : 12;
+		badgeW = TextWidth( badge, bpx, true ) + 14;
+		FillRound( x + kCardW - pad - badgeW, ty + 1, badgeW, bpx + 8, ( bpx + 8 ) / 2, lobby ? kAccent : Rgba( 70, 76, 92 ) );
+		UIText( badge, x + kCardW - pad - badgeW / 2, ty + 4, bpx, true, lobby ? Rgba( 10, 30, 14 ) : kText, 1 );
 	}
-	UIText( p.type == PADTYPE_XBOXONE ? "Xbox One / Series" : Hub::TypeName( p.type ), x + pad, ty, 16, true, kText, 0, w - badgeW - 6 );
+	UIText( p.type == PADTYPE_XBOXONE ? "Xbox One / Series" : Hub::TypeName( p.type ), x + pad, ty, CompactCards() ? 13 : 16, true, kText, 0, w - badgeW - 6 );
+	if ( CompactCards() )
+	{
+		DrawLightLine( p, x + pad, ty + 22, w, 11 );
+		return;
+	}
 	ty += 24;
 	std::string sub = p.name;
 	if ( p.power >= 0 && p.power <= 4 ) sub += std::string( "  \xC2\xB7  " ) + ( p.power == 4 ? "wired" : std::string( "battery " ) + Hub::PowerName( p.power ) );
@@ -497,30 +543,7 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 	ty += 20;
 
 	// light
-	if ( p.hasLed || p.type == PADTYPE_PS4 || p.type == PADTYPE_PS5 )
-	{
-		Uint8 led[ 3 ];
-		bool dflt;
-		ShownLed( p, led, &dflt );
-		FillRound( x + pad, ty + 1, 16, 16, 4, Rgba( 90, 96, 112 ) );
-		FillRound( x + pad + 2, ty + 3, 12, 12, 3, Rgba( led[ 0 ], led[ 1 ], led[ 2 ] ) );
-		int lw = UIText( "Light bar: " + LedName( led ), x + pad + 24, ty, 13, true, kText, 0, w - 24 );
-		UIText( dflt ? "player default" : "set by game", x + pad + 24 + lw + 6, ty + 1, 12, false, kMuted, 0, w - 30 - lw );
-	}
-	else if ( p.type == PADTYPE_XBOX360 )
-	{
-		static const char *quad[ 4 ] = { "top left", "top right", "bottom left", "bottom right" };
-		int slot = p.xinputSlot;
-		DrawRing( ( float )( x + pad + 8 ), ( float )( ty + 9 ), 5, 9, slot, Rgba( 70, 74, 88 ) );
-		if ( slot >= 0 && slot < 4 )
-			UIText( "Ring: quadrant " + std::to_string( slot + 1 ) + " (" + quad[ slot ] + ")", x + pad + 24, ty, 13, true, kText, 0, w - 24 );
-		else
-			UIText( "Press a button to read its ring", x + pad + 24, ty, 13, false, kMuted, 0, w - 24 );
-	}
-	else if ( p.type == PADTYPE_XBOXONE )
-		UIText( "No player light; badge shows its slot", x + pad, ty, 12, false, kMuted, 0, w );
-	else
-		UIText( "No light the hub can show", x + pad, ty, 12, false, kMuted, 0, w );
+	DrawLightLine( p, x + pad, ty, w, 13 );
 
 	// rumble / identify
 	SDL_Rect rb = { x + pad, y + kCardH - 32, 72, 22 };
@@ -534,17 +557,22 @@ static void DrawHeader( int winW )
 {
 	Fill( 0, 0, winW, kHeaderH, Rgba( 24, 27, 35 ) );
 	UIText( "Pad Hub", 16, 8, 22, true, kText );
-	static const char *tabs[ 3 ] = { "Controllers", "People", "Settings" };
+	// tabs shown depend on the interface size; ids: 0 controllers (Home in Full), 1 players, 2 settings
+	const char *names[ 3 ] = { g_uiMode == UI_FULL ? "Home" : "Controllers", "Players", "Settings" };
+	std::vector<int> tabs = { 0 };
+	if ( g_uiMode != UI_MINIMAL ) tabs.push_back( 1 );
+	tabs.push_back( 2 );
 	int tx = 16 + TextWidth( "Pad Hub", 22, true ) + 16;
-	for ( int t = 0; t < 3; ++t )
+	for ( int t : tabs )
 	{
-		int w = TextWidth( tabs[ t ], 13, true ) + 22;
+		int w = TextWidth( names[ t ], 13, true ) + 22;
 		SDL_Rect r = { tx, 9, w, 26 };
 		FillRound( r.x, r.y, r.w, r.h, 13, g_tab == t ? Rgba( 60, 66, 84 ) : ( Hover( r ) ? Rgba( 40, 44, 56 ) : Rgba( 30, 33, 42 ) ) );
-		UIText( tabs[ t ], r.x + w / 2, r.y + 5, 13, true, g_tab == t ? kText : kMuted, 1 );
+		UIText( names[ t ], r.x + w / 2, r.y + 5, 13, true, g_tab == t ? kText : kMuted, 1 );
 		g_hits.push_back( { r, HIT_TAB, "", t } );
 		tx += w + 6;
 	}
+	if ( g_uiMode == UI_MINIMAL ) return;   // just the tabs
 	std::string sub;
 	SDL_Color subc = kMuted;
 	if ( !g_hub.listening ) { sub = g_hub.listenError; subc = kWarn; }
@@ -628,11 +656,11 @@ static void DrawPeople( int winW, int winH )
 	const int nameW = 230, appW = 250, rowH = 48, delW = 84;
 	int y = kHeaderH + 24 - g_scroll;
 	int x = 32;
-	UIText( "Link the profile each person uses in each game, so games with different names still know who's playing.", x, y, 15, false, kMuted, 0, winW - 64 );
+	UIText( "Link the profile each player uses in each game, so games with different names still know who's playing.", x, y, 15, false, kMuted, 0, winW - 64 );
 	y += 34;
 	SDL_Rect add = { x, y, 130, 32 };
 	FillRound( add.x, add.y, add.w, add.h, 16, Hover( add ) ? Rgba( 70, 170, 100 ) : kAccent );
-	UIText( "+ Add person", add.x + add.w / 2, add.y + 6, 15, true, Rgba( 10, 30, 14 ), 1 );
+	UIText( "+ Add player", add.x + add.w / 2, add.y + 6, 15, true, Rgba( 10, 30, 14 ), 1 );
 	g_hits.push_back( { add, HIT_PADD, "", 0 } );
 	y += 52;
 
@@ -642,7 +670,7 @@ static void DrawPeople( int winW, int winH )
 		y += 30;
 	}
 	// column headings
-	UIText( "Person", x + 4, y, 14, true, kMuted );
+	UIText( "Player", x + 4, y, 14, true, kMuted );
 	for ( size_t j = 0; j < apps.size(); ++j ) UIText( apps[ j ], x + nameW + 16 + ( int )j * ( appW + 12 ) + 4, y, 14, true, kMuted, 0, appW - 8 );
 	y += 26;
 
@@ -681,7 +709,7 @@ static void DrawPeople( int winW, int winH )
 		y += rowH;
 	}
 	if ( g_hub.people.empty() )
-		UIText( "Nobody yet. Add a person, then use < > to pick their profile in each game.", x, y + 6, 15, false, kMuted );
+		UIText( "Nobody yet. Add a player, then use < > to pick their profile in each game.", x, y + 6, 15, false, kMuted );
 	g_contentH = y + g_scroll - kHeaderH + 40;
 	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
@@ -704,6 +732,23 @@ static void DrawSettings( int winW, int winH )
 	SDL_Rect clip = { 0, kHeaderH, winW, viewH };
 	SDL_RenderSetClipRect( g_ren, &clip );
 	int x = 32, y = kHeaderH + 24 - g_scroll, w = winW - 64;
+
+	UIText( "Interface", x, y, 19, true, kText );
+	y += 32;
+	{
+		static const char *modes[ 3 ] = { "Minimal", "Pads", "Full" };
+		static const char *what[ 3 ] = { "Small pad cards, nothing else", "Pad details and the Players page", "Full screen: pads along the anchored edge, game library in the rest" };
+		for ( int i = 0; i < 3; ++i )
+		{
+			SDL_Rect r = { x + i * 120, y, 112, 34 };
+			bool sel = g_uiMode == i;
+			FillRound( r.x, r.y, r.w, r.h, 10, sel ? Rgba( 44, 86, 58 ) : ( Hover( r ) ? kCardHi : kCard ) );
+			UIText( modes[ i ], r.x + r.w / 2, r.y + 8, 15, sel, sel ? kText : kMuted, 1 );
+			g_hits.push_back( { r, HIT_UIMODE, "", i } );
+		}
+		UIText( what[ g_uiMode ], x, y + 44, 15, false, kMuted, 0, w );
+	}
+	y += 80;
 
 	UIText( "Window position", x, y, 19, true, kText );
 	y += 32;
@@ -754,6 +799,188 @@ static void DrawSettings( int winW, int winH )
 	SDL_RenderSetClipRect( g_ren, nullptr );
 }
 
+// ---------------------------------------------------------------------------
+// Home page in the Full interface: the window fills the screen, the pads sit in a
+// strip along the anchored edge, and the rest is the game library.
+// ---------------------------------------------------------------------------
+static int g_stripSide = 0;     // 0 top, 1 bottom, 2 left, 3 right
+static int g_stripAlign = 1;    // along the strip: 0 start, 1 centre, 2 end
+static bool g_wasFull = false;
+static const int kTileW = 150, kTileImgH = 225, kTileH = 225 + 46, kTileGap = 18;
+struct CoverTex { SDL_Texture *tex = nullptr; int w = 0, h = 0; };
+static std::unordered_map<std::string, CoverTex> g_covers;
+static float g_coverScale = 0;
+
+static CoverTex &Cover( const LibGame &g )
+{
+	if ( g_coverScale != g_drawScale )
+	{
+		for ( auto &kv : g_covers ) if ( kv.second.tex ) SDL_DestroyTexture( kv.second.tex );
+		g_covers.clear();
+		g_coverScale = g_drawScale;
+	}
+	auto it = g_covers.find( g.image );
+	if ( it != g_covers.end() ) return it->second;
+	CoverTex c;
+	// portrait covers fill the tile; landscape store headers fit its width
+	int w = kTileW, h = g.cover ? kTileImgH : kTileW * 215 / 460;
+	Image img;
+	if ( LoadImageFile( Widen( g.image ), ( int )lroundf( w * g_drawScale ), ( int )lroundf( h * g_drawScale ), img ) )
+	{
+		c.tex = MakeTexture( img.px.data(), img.w, img.h );
+		c.w = w; c.h = h;
+	}
+	return g_covers[ g.image ] = c;
+}
+
+static void AddGameDialog()
+{
+	wchar_t file[ MAX_PATH ] = {};
+	OPENFILENAMEW ofn = {};
+	ofn.lStructSize = sizeof( ofn );
+	ofn.lpstrFilter = L"Games and shortcuts (*.exe, *.lnk, *.url)\0*.exe;*.lnk;*.url\0All files\0*.*\0";
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = MAX_PATH;
+	ofn.lpstrTitle = L"Add a game to Pad Hub";
+	ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR;
+	if ( GetOpenFileNameW( &ofn ) ) Library::Add( file );
+}
+
+static std::string Initials( const std::string &name )
+{
+	std::string o;
+	bool start = true;
+	for ( char c : name )
+	{
+		if ( isalnum( ( unsigned char )c ) ) { if ( start && o.size() < 3 ) o += ( char )toupper( ( unsigned char )c ); start = false; }
+		else start = true;
+	}
+	return o.empty() ? "?" : o;
+}
+
+static void DrawLibrary( const SDL_Rect &area )
+{
+	SDL_RenderSetClipRect( g_ren, &area );
+	auto &games = Library::Games();
+	int x0 = area.x + 24, y = area.y + 18 - g_scroll;
+	UIText( "Game library", x0, y, 19, true, kText );
+	UIText( std::to_string( games.size() ) + ( games.size() == 1 ? " game" : " games" ) + "  \xC2\xB7  click a game to start it",
+		x0 + TextWidth( "Game library", 19, true ) + 14, y + 5, 13, false, kMuted, 0, area.w - 200 );
+	y += 44;
+	int cols = std::max( 1, ( area.w - 48 + kTileGap ) / ( kTileW + kTileGap ) );
+	std::vector<std::string> running = g_hub.AppNames();
+	auto visibleHit = [ & ]( SDL_Rect r, HitKind k, int arg ) {
+		int top = std::max( r.y, area.y ), bot = std::min( r.y + r.h, area.y + area.h );
+		if ( bot > top ) g_hits.push_back( { { r.x, top, r.w, bot - top }, k, "", arg } );
+	};
+	for ( int i = 0; i <= ( int )games.size(); ++i )
+	{
+		int tx = x0 + ( i % cols ) * ( kTileW + kTileGap ), ty = y + ( i / cols ) * ( kTileH + kTileGap );
+		SDL_Rect tile = { tx, ty, kTileW, kTileH }, img = { tx, ty, kTileW, kTileImgH };
+		if ( ty > area.y + area.h || ty + kTileH < area.y ) continue;
+		bool hov = Hover( tile ) && Inside( area, g_mouseX, g_mouseY );
+		if ( i == 0 )
+		{
+			// the + tile
+			FillRound( img.x, img.y, img.w, img.h, 10, hov ? Rgba( 44, 50, 64 ) : Rgba( 30, 33, 42 ) );
+			FillRound( img.x + img.w / 2 - 30, img.y + img.h / 2 - 50, 60, 60, 30, hov ? kAccent : Rgba( 58, 64, 80 ) );
+			UIText( "+", img.x + img.w / 2, img.y + img.h / 2 - 50, 44, true, hov ? Rgba( 10, 30, 14 ) : kText, 1 );
+			UIText( "Add game", img.x + img.w / 2, img.y + img.h / 2 + 22, 15, true, kText, 1 );
+			UIText( "exe or shortcut", img.x + img.w / 2, img.y + img.h / 2 + 42, 12, false, kMuted, 1 );
+			visibleHit( tile, HIT_GADD, 0 );
+			continue;
+		}
+		const LibGame &g = games[ i - 1 ];
+		if ( hov ) FillRound( img.x - 3, img.y - 3, img.w + 6, img.h + 6, 12, kAccent );
+		FillRound( img.x, img.y, img.w, img.h, 10, kCard );
+		CoverTex *c = g.image.empty() ? nullptr : &Cover( g );
+		if ( c && c->tex )
+		{
+			SDL_FRect dst = { ( float )img.x, ( float )( img.y + ( g.cover ? 0 : ( img.h - c->h ) / 2 ) ), ( float )c->w, ( float )c->h };
+			SDL_RenderCopyF( g_ren, c->tex, nullptr, &dst );
+		}
+		else
+		{
+			UIText( Initials( g.name ), img.x + img.w / 2, img.y + img.h / 2 - 30, 40, true, Rgba( 120, 128, 150 ), 1 );
+			if ( !g.looked ) UIText( "Looking up on Steam...", img.x + img.w / 2, img.y + img.h / 2 + 30, 11, false, kMuted, 1, img.w - 8 );
+		}
+		bool on = false;
+		for ( auto &a : running ) if ( _stricmp( a.c_str(), g.name.c_str() ) == 0 ) on = true;
+		if ( on ) { FillRound( img.x + 8, img.y + 8, 64, 20, 10, kAccent ); UIText( "Running", img.x + 40, img.y + 11, 11, true, Rgba( 10, 30, 14 ), 1 ); }
+		if ( hov )
+		{
+			FillRound( img.x + img.w / 2 - 40, img.y + img.h - 40, 80, 28, 14, kAccent );
+			UIText( "Launch", img.x + img.w / 2, img.y + img.h - 35, 14, true, Rgba( 10, 30, 14 ), 1 );
+			SDL_Rect del = { img.x + img.w - 30, img.y + 6, 24, 24 };
+			FillRound( del.x, del.y, del.w, del.h, 12, Hover( del ) ? Rgba( 160, 60, 60 ) : Rgba( 20, 22, 28, 220 ) );
+			UIText( "x", del.x + 12, del.y + 3, 14, true, kText, 1 );
+			visibleHit( del, HIT_GDEL, i - 1 );   // before the tile, so it wins
+		}
+		UIText( g.name, tx + 2, ty + kTileImgH + 6, 13, true, kText, 0, kTileW - 4 );
+		std::string sub = !g.developer.empty() ? g.developer + ( g.year.empty() ? "" : "  \xC2\xB7  " + g.year ) : ( g.looked ? "Not on Steam" : "" );
+		UIText( sub, tx + 2, ty + kTileImgH + 25, 11, false, kMuted, 0, kTileW - 4 );
+		visibleHit( tile, HIT_GLAUNCH, i - 1 );
+	}
+	int rows = ( int )games.size() / cols + 1;
+	g_contentH = 62 + rows * ( kTileH + kTileGap ) + 10;
+	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - area.h ) );
+	SDL_RenderSetClipRect( g_ren, nullptr );
+}
+
+static void DrawCard( Pad &p, int x, int y, Uint32 now );
+static void DrawHome( int winW, int winH, Uint32 now )
+{
+	int n = ( int )g_hub.pads.size();
+	bool row = g_stripSide <= 1;
+	int top = kHeaderH, availH = winH - kHeaderH;
+	int stripH = kCardH + 2 * kGap, stripW = kCardW + 2 * kGap;
+	SDL_Rect strip, lib;
+	if ( row )
+	{
+		strip = { 0, g_stripSide == 0 ? top : winH - stripH, winW, stripH };
+		lib = { 0, g_stripSide == 0 ? top + stripH : top, winW, availH - stripH };
+	}
+	else
+	{
+		strip = { g_stripSide == 2 ? 0 : winW - stripW, top, stripW, availH };
+		lib = { g_stripSide == 2 ? stripW : 0, top, winW - stripW, availH };
+	}
+	Fill( strip.x, strip.y, strip.w, strip.h, Rgba( 13, 15, 20 ) );
+	SDL_RenderSetClipRect( g_ren, &strip );
+	if ( n == 0 )
+		UIText( "No controllers connected", strip.x + strip.w / 2, strip.y + strip.h / 2 - 10, 15, true, kMuted, 1, strip.w - 16 );
+	int total = row ? n * kCardW + ( n - 1 ) * kGap : n * kCardH + ( n - 1 ) * kGap;
+	int span = row ? strip.w : strip.h;
+	int start = g_stripAlign == 0 ? kGap : g_stripAlign == 2 ? span - kGap - total : ( span - total ) / 2;
+	start = std::max( kGap, start );
+	for ( int i = 0; i < n; ++i )
+	{
+		int cx = row ? strip.x + start + i * ( kCardW + kGap ) : strip.x + kGap;
+		int cy = row ? strip.y + kGap : strip.y + start + i * ( kCardH + kGap );
+		DrawCard( g_hub.pads[ i ], cx, cy, now );
+	}
+	SDL_RenderSetClipRect( g_ren, nullptr );
+	DrawLibrary( lib );
+	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
+	DrawHeader( winW );
+}
+
+// Card and header sizes for the interface size picked in Settings
+static void ApplyUiMode()
+{
+	std::string m = g_hub.Setting( "ui_mode", "pads" );
+	g_uiMode = m == "minimal" ? UI_MINIMAL : m == "full" ? UI_FULL : UI_PADS;
+	bool mini = g_uiMode == UI_MINIMAL, small = CompactCards();
+	kCardW = small ? 180 : 260;
+	kCardH = small ? 176 : 328;
+	kImgW = small ? 156 : 236;
+	kImgH = small ? 117 : 177;
+	kHeaderH = mini ? 44 : 64;
+	kMinW = mini ? 280 : 420;
+	g_picScale = 0;   // reload the pictures at the new size
+	if ( g_tab == 1 && mini ) g_tab = 0;
+}
+
 static void CommitEdit()
 {
 	if ( g_editPerson < 0 ) return;
@@ -785,6 +1012,7 @@ static void Draw( Uint32 now )
 	SDL_SetRenderDrawColor( g_ren, kBg.r, kBg.g, kBg.b, 255 );
 	SDL_RenderClear( g_ren );
 
+	if ( g_tab == 0 && g_uiMode == UI_FULL ) { DrawHome( winW, winH, now ); return; }
 	if ( g_tab == 1 || g_tab == 2 )
 	{
 		if ( g_tab == 1 ) DrawPeople( winW, winH );
@@ -837,13 +1065,24 @@ static void OnMouseDown( int mx, int my )
 			g_hub.SetSetting( "anchor", kAnchors[ h.arg ].key );
 			ApplyAnchor();
 			return;
+		case HIT_UIMODE:
+		{
+			static const char *keys[ 3 ] = { "minimal", "pads", "full" };
+			g_hub.SetSetting( "ui_mode", keys[ h.arg ] );
+			ApplyUiMode();
+			ApplyAnchor();
+			return;
+		}
+		case HIT_GADD: AddGameDialog(); return;
+		case HIT_GLAUNCH: Library::Launch( h.arg ); return;
+		case HIT_GDEL: Library::Remove( h.arg ); return;
 		case HIT_TOGGLE:
 			if ( h.arg == 0 ) g_hub.SetSetting( "pads_off_on_exit", g_hub.Setting( "pads_off_on_exit", "1" ) == "1" ? "0" : "1" );
 			else if ( h.arg == 1 ) g_hub.SetSetting( "keep_led", g_hub.Setting( "keep_led", "1" ) == "1" ? "0" : "1" );
 			else SetStartup( !StartupEnabled() );
 			return;
 		case HIT_PADD:
-			g_hub.AddPerson( "Person " + std::to_string( g_hub.people.size() + 1 ) );
+			g_hub.AddPerson( "Player " + std::to_string( g_hub.people.size() + 1 ) );
 			StartEdit( ( int )g_hub.people.size() - 1, "" );
 			return;
 		case HIT_PNAME: if ( g_editPerson != h.arg ) StartEdit( h.arg, g_hub.people[ h.arg ].name ); return;
@@ -948,9 +1187,28 @@ static void ApplyAnchor( bool startup )
 	RECT work = mi.rcWork;
 	int workW = work.right - work.left, workH = work.bottom - work.top;
 
+	const AnchorDef &ad = kAnchors[ a ];
+	if ( g_uiMode == UI_FULL )
+	{
+		// Full: the window fills the screen; the anchor picks the edge the pads strip sits on
+		g_wasFull = true;
+		g_layout = LAYOUT_GRID;
+		SetUiScale( 1.0f );
+		g_stripSide = ad.row == 0 ? 0 : ad.row == 2 ? 1 : ad.col == 0 ? 2 : ad.col == 2 ? 3 : 0;   // Free: top
+		g_stripAlign = ad.row == 1 ? 0 : ad.col;
+		SDL_SetWindowMinimumSize( g_window, 100, 100 );
+		if ( IsWindowVisible( h ) ) ShowWindow( h, SW_MAXIMIZE );
+		else SetWindowPos( h, nullptr, work.left, work.top, workW, workH, SWP_NOZORDER | SWP_NOACTIVATE );
+		g_scroll = 0;
+		return;
+	}
+	bool leavingFull = g_wasFull;
+	g_wasFull = false;
+	if ( leavingFull && IsZoomed( h ) ) ShowWindow( h, SW_RESTORE );
+
 	if ( a == kAnchorNone )
 	{
-		if ( g_layout == LAYOUT_GRID && !startup ) return;
+		if ( g_layout == LAYOUT_GRID && !startup && !leavingFull ) return;
 		// a normal free window
 		g_layout = LAYOUT_GRID;
 		SetUiScale( 1.0f );
@@ -1278,6 +1536,8 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	g_msgWnd = CreateWindowExW( WS_EX_TOOLWINDOW, kMsgClass, L"Pad Hub", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr );
 	g_taskbarCreated = RegisterWindowMessageW( L"TaskbarCreated" );
 	AddTrayIcon();
+	Library::Load();
+	ApplyUiMode();
 	ApplyAnchor( true );
 
 	Uint32 lastDraw = 0, lastTip = 0;
@@ -1295,10 +1555,11 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 				if ( e.window.event == SDL_WINDOWEVENT_CLOSE ) SDL_HideWindow( g_window ); // keep running in the tray
 				break;
 			case SDL_MOUSEMOTION:
-				g_mouseX = e.motion.x; g_mouseY = e.motion.y;
+				// window pixels -> layout units (SDL only converts these when a logical size is set)
+				g_mouseX = ( int )( e.motion.x / g_drawScale ); g_mouseY = ( int )( e.motion.y / g_drawScale );
 				break;
 			case SDL_MOUSEBUTTONDOWN:
-				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( e.button.x, e.button.y );
+				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( ( int )( e.button.x / g_drawScale ), ( int )( e.button.y / g_drawScale ) );
 				break;
 			case SDL_MOUSEWHEEL:
 				if ( g_tab == 0 && g_layout == LAYOUT_ROW ) g_scroll += ( e.wheel.x - e.wheel.y ) * 60;   // the row scrolls sideways
@@ -1328,6 +1589,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 
 		Uint32 now = SDL_GetTicks();
 		g_hub.Tick( now );
+		Library::Poll();   // Steam lookups that finished in the background
 		if ( g_hub.pads.size() != lastPadCount ) { lastPadCount = g_hub.pads.size(); ApplyAnchor(); }   // resize the row/column
 		if ( g_wantShow ) { g_wantShow = false; ShowHub(); visible = true; }
 		if ( now - lastTip > 2000 ) { lastTip = now; UpdateTrayTip(); }
@@ -1343,6 +1605,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	RemoveTrayIcon();
 	if ( g_hub.Setting( "pads_off_on_exit", "1" ) == "1" ) g_hub.TurnPadsOff();
 	g_hub.Shutdown();
+	Library::Shutdown();
 	for ( auto &kv : g_text ) SDL_DestroyTexture( kv.second.tex );
 	SDL_DestroyRenderer( g_ren );
 	SDL_DestroyWindow( g_window );

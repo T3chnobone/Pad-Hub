@@ -16,6 +16,12 @@ controller, lobby, profile, score and menu information with any game or tool tha
   instant; with several, press any button on a pad and its card picks up the right quadrant. No driver
   swap is needed or done, so the hub can't change which quadrant is lit.
 - **Rumble** buzzes a pad so you can tell which one it is. Pressing any button on a pad flashes its card.
+- **Interface** (Settings): **Minimal** shows small pad cards and nothing else; **Pads** shows full pad
+  cards and the **Players** page; **Full** maximises the window, puts the pads in a strip along the
+  anchored edge, and fills the rest with a **game library**. The + tile adds a game's exe or a shortcut
+  (Steam `.url` shortcuts are matched by app id); the hub looks the game up on the Steam store and
+  caches its name, developer, year, description and cover art (`games.json`, `library\`). Click a
+  game to start it.
 - **Settings** page: pin the window to any screen corner, the top, bottom, left or right edge, or leave
   it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
   fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.
@@ -47,9 +53,9 @@ cmake --build build --config Release
 `-A Win32` matches the 32-bit SDL2.dll that the GoldenEye: Source mod ships (copied from
 `PADHUB_SDL2_DLL`). For a 64-bit build, use `-A x64` and point `PADHUB_SDL2_DLL` at a 64-bit SDL2.dll.
 
-## People
+## Players
 
-The **People** page links one person's profile names across games ("Anthony" is Bond in
+The **Players** page links one person's profile names across games ("Anthony" is Bond in
 GoldenEye and ANTHONY in Micro Machines). Click **+ Add person**, type a name, then use **< >**
 in each game's column to pick that person's profile there. A game's column appears once it has
 connected and sent its profile list. Saved in `people.json` next to the exe.
