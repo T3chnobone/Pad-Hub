@@ -21,14 +21,25 @@ controller, lobby, profile, score and menu information with any game or tool tha
   anchored edge, and fills the rest with a **game library**. The + tile adds a game's exe or a shortcut
   (Steam `.url` shortcuts are matched by app id); the hub looks the game up on the Steam store and
   caches its name, developer, year, description and cover art (`games.json`, `library\`). Click a
-  game to start it.
+  game to start it. Games are listed alphabetically.
   Adding a game asks you to pick its name (folder, exe or file details, or type your own) and
   then its Steam entry (or search for something else, or none). Right-click a game (or press B on
-  it) for **Launch**, **Scrape** (pick the name and Steam entry again) and **Remove**.
-- **Pads in the Full interface:** while Pad Hub has focus, the d-pad or left stick moves around the
-  library, A launches, B opens a game's options; hints for the face buttons show bottom right. In
-  full screen (button top right, or F11) typing uses an on-screen keyboard you can drive with the pad
-  (A type, B delete, X space, Y done).
+  it) for **Launch**, **Scrape** (pick the name and Steam entry again), **Change cover art** and
+  **Remove**.
+- **Cover art** comes from three sources, shown side by side to pick from: **Steam** (library
+  capsule and store header), **SteamGridDB** (community grids; needs your own free API key: copy it
+  from steamgriddb.com, then **Paste key** in Settings; it's kept in `pad-hub.ini` on this PC only)
+  and **OpenRetro** (box art from openretro.org, mostly Amiga and other retro systems).
+  `pad-hub.exe --test-covers "name" [key]` logs what each source finds to `pad-hub.log`.
+- **Pads in full screen** (button top right, or F11): each pad shows dimmed with **Press Start to
+  Join**. Start joins, left / right picks who's playing (anyone on the Players page, a new player,
+  or Guest) and A / Cross accepts. The first pad to join drives the library (d-pad or left stick
+  moves, A launches, B opens a game's options); if it leaves (Back / Select) or is unplugged, the
+  next pad that joined takes over. Start on a joined pad picks a different player. Hints bottom
+  right are drawn for the pad in control (Xbox letters, PlayStation shapes). Typing uses an
+  on-screen keyboard (A type, B delete, X space, Y done). Outside full screen it's mouse only.
+- **Players** page: player names stay put and the games sit in one row, alphabetical, that scrolls
+  sideways (mouse wheel over the games, or the arrows at either end).
 - **Settings** page: pin the window to any screen corner, the top, bottom, left or right edge, or leave
   it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
   fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.

@@ -619,6 +619,7 @@ std::vector<std::string> Library::NameOptions( const std::wstring &path, int *st
 	return out;
 }
 
+static void SortGames();
 void Library::Add( const std::wstring &path, const std::string &name, int appid )
 {
 	LibGame g;
@@ -627,13 +628,19 @@ void Library::Add( const std::wstring &path, const std::string &name, int appid 
 	g.appid = appid;
 	g.looked = appid == 0;
 	s_games.push_back( g );
+	SortGames();
 	Save();
 	if ( appid ) Queue( { g.path, g.name, appid } );
 }
 
 // ---------------------------------------------------------------------------
-// Storage
+// Storage (kept in alphabetical order)
 // ---------------------------------------------------------------------------
+static void SortGames()
+{
+	std::stable_sort( s_games.begin(), s_games.end(), []( const LibGame &a, const LibGame &b ) { return _stricmp( a.name.c_str(), b.name.c_str() ) < 0; } );
+}
+
 std::vector<LibGame> &Library::Games() { return s_games; }
 
 void Library::Load()
@@ -660,6 +667,7 @@ void Library::Load()
 			s_games.push_back( g );
 			if ( !g.looked && g.appid ) Queue( { g.path, g.name, g.appid } );   // retry details that never arrived
 		}
+	SortGames();
 }
 
 void Library::Save()
@@ -691,8 +699,10 @@ void Library::Update( int i, const std::string &name, int appid )
 	g.appid = appid;
 	g.developer.clear(); g.year.clear(); g.about.clear(); g.image.clear(); g.cover = false;
 	g.looked = appid == 0;
+	Job job = { g.path, g.name, appid };
+	SortGames();
 	Save();
-	if ( appid ) Queue( { g.path, g.name, appid } );
+	if ( appid ) Queue( job );
 }
 
 void Library::Remove( int i )
