@@ -38,6 +38,7 @@ the build copies both.
   right-click it for **Settings**, **Start with Windows**, **Keep light bar colours if a game resets them**, and **Quit**.
 - Launching the exe again opens the running hub instead of starting a second one.
 - `--background` starts hidden in the tray (this is what Start with Windows uses).
+- `--quit` tells the running hub to quit (turning pads off), e.g. before replacing the exe.
 - `--demo` adds four fake pads; `--snapshot file.png --demo` renders one frame to a PNG and exits.
 - A log is written to `pad-hub.log` next to the exe.
 

@@ -32,6 +32,7 @@
 static const wchar_t *kMsgClass = L"PadHubTrayWindow";
 static const UINT WM_TRAY = WM_APP + 1;
 static const UINT WM_SHOWHUB = WM_APP + 2;
+static const UINT WM_QUITHUB = WM_APP + 3;   // sent by `pad-hub.exe --quit`
 enum { IDM_OPEN = 100, IDM_SETTINGS, IDM_STARTUP, IDM_KEEPLED, IDM_QUIT };
 
 static Hub g_hub;
@@ -1469,6 +1470,7 @@ static LRESULT CALLBACK MsgWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 		return 0;
 	}
 	if ( msg == WM_SHOWHUB ) { g_wantShow = true; return 0; }
+	if ( msg == WM_QUITHUB ) { g_running = false; return 0; }
 	if ( msg == WM_CLOSE ) { g_running = false; return 0; }   // e.g. taskkill or an installer: quit properly (pads off) instead of being killed
 	if ( msg == WM_QUERYENDSESSION ) return TRUE;
 	if ( msg == WM_ENDSESSION ) { if ( wp ) g_running = false; return 0; }
@@ -1536,11 +1538,12 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 {
 	int argc = 0;
 	wchar_t **argv = CommandLineToArgvW( GetCommandLineW(), &argc );
-	bool background = false, demo = false;
+	bool background = false, demo = false, quit = false;
 	std::wstring snapshot;
 	for ( int i = 1; i < argc; ++i )
 	{
 		if ( !wcscmp( argv[ i ], L"--background" ) ) background = true;
+		else if ( !wcscmp( argv[ i ], L"--quit" ) ) quit = true;
 		else if ( !wcscmp( argv[ i ], L"--demo" ) ) demo = true;
 		else if ( !wcscmp( argv[ i ], L"--people" ) ) g_tab = 1;
 		else if ( !wcscmp( argv[ i ], L"--snapshot" ) && i + 1 < argc ) { snapshot = argv[ ++i ]; demo = true; }
@@ -1554,10 +1557,12 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 		if ( GetLastError() == ERROR_ALREADY_EXISTS )
 		{
 			HWND other = FindWindowW( kMsgClass, nullptr );
-			if ( other && !background ) PostMessageW( other, WM_SHOWHUB, 0, 0 );
+			if ( other && quit ) PostMessageW( other, WM_QUITHUB, 0, 0 );   // quit the running hub properly (pads off)
+			else if ( other && !background ) PostMessageW( other, WM_SHOWHUB, 0, 0 );
 			return 0;
 		}
 	}
+	if ( quit ) return 0;   // nothing running to quit
 
 	Log( "Pad Hub starting" );
 	CoInitializeEx( nullptr, COINIT_APARTMENTTHREADED );
