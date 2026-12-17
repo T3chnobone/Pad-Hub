@@ -970,11 +970,11 @@ static void ApplyUiMode()
 {
 	std::string m = g_hub.Setting( "ui_mode", "pads" );
 	g_uiMode = m == "minimal" ? UI_MINIMAL : m == "full" ? UI_FULL : UI_PADS;
-	bool mini = g_uiMode == UI_MINIMAL, small = CompactCards();
-	kCardW = small ? 180 : 260;
-	kCardH = small ? 176 : 328;
-	kImgW = small ? 156 : 236;
-	kImgH = small ? 117 : 177;
+	bool mini = g_uiMode == UI_MINIMAL, compact = CompactCards();
+	kCardW = compact ? 180 : 260;
+	kCardH = compact ? 176 : 328;
+	kImgW = compact ? 156 : 236;
+	kImgH = compact ? 117 : 177;
 	kHeaderH = mini ? 44 : 64;
 	kMinW = mini ? 280 : 420;
 	g_picScale = 0;   // reload the pictures at the new size
