@@ -16,6 +16,16 @@ struct LibGame
 	bool looked = false;     // Steam lookup finished (matched or not)
 };
 
+// A cover art candidate from one of the sources (Steam, SteamGridDB, OpenRetro)
+struct CoverPick
+{
+	std::string source;      // "Steam", "SteamGridDB", "OpenRetro"
+	std::string label;       // what it's for (the matched game's name)
+	std::string thumb;       // downloaded preview (full path, UTF-8)
+	std::string url;         // full-size image to download if picked
+	bool portrait = true;    // box / library art (else a landscape header)
+};
+
 namespace Library
 {
 	void Load();
@@ -30,6 +40,12 @@ namespace Library
 	void Update( int i, const std::string &name, int appid );   // re-scrape: new name / Steam entry
 	void Remove( int i );
 	void Launch( int i );
+	// Cover art: look for candidates from every source for game i, searching for term
+	void FindCovers( int i, const std::string &term );
+	bool CoverResults( std::vector<CoverPick> &out, std::vector<std::string> &notes );   // true once all sources finished
+	void UseCover( int i, const CoverPick &pick );         // downloads it in the background, then sets it
+	void SetSteamGridDbKey( const std::string &key );      // from Settings (kept in pad-hub.ini, never in the repo)
+	void TestCovers( const std::string &term );            // --test-covers: logs what each source finds
 	bool Poll();                            // applies finished lookups; true if anything changed
 	void Shutdown();
 }

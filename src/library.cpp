@@ -52,7 +52,7 @@ static std::wstring ExeFolder()
 // ---------------------------------------------------------------------------
 // HTTP (WinHTTP)
 // ---------------------------------------------------------------------------
-static bool HttpGet( const std::wstring &url, std::string &out )
+static bool HttpGet( const std::wstring &url, std::string &out, const std::wstring &headers = L"", DWORD *statusOut = nullptr )
 {
 	URL_COMPONENTS uc = {};
 	uc.dwStructSize = sizeof( uc );
@@ -64,15 +64,17 @@ static bool HttpGet( const std::wstring &url, std::string &out )
 	if ( !WinHttpCrackUrl( url.c_str(), 0, 0, &uc ) ) return false;
 	std::wstring full = std::wstring( path ) + extra;
 	bool ok = false;
+	if ( statusOut ) *statusOut = 0;
 	HINTERNET ses = WinHttpOpen( L"PadHub/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
 	if ( !ses ) ses = WinHttpOpen( L"PadHub/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
 	HINTERNET con = ses ? WinHttpConnect( ses, host, uc.nPort, 0 ) : nullptr;
 	HINTERNET req = con ? WinHttpOpenRequest( con, L"GET", full.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
 		uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0 ) : nullptr;
-	if ( req && WinHttpSendRequest( req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0 ) && WinHttpReceiveResponse( req, nullptr ) )
+	if ( req && WinHttpSendRequest( req, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(), headers.empty() ? 0 : ( DWORD )-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0 ) && WinHttpReceiveResponse( req, nullptr ) )
 	{
 		DWORD status = 0, len = sizeof( status );
 		WinHttpQueryHeaders( req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &len, WINHTTP_NO_HEADER_INDEX );
+		if ( statusOut ) *statusOut = status;
 		if ( status == 200 )
 		{
 			out.clear();
@@ -110,8 +112,9 @@ static std::wstring UrlEncode( const std::string &s )
 // Steam lookup (background thread): store search for a name, then app details.
 // Uses the Steam store's public JSON endpoints.
 // ---------------------------------------------------------------------------
-struct Job { std::string path, name; int appid; bool search = false; };
-struct Result { std::string path, name, developer, year, about, image; int appid = 0; bool cover = false; };
+enum JobKind { JOB_DETAILS, JOB_SEARCH, JOB_COVERS, JOB_USECOVER };
+struct Job { std::string path, name; int appid = 0; JobKind kind = JOB_DETAILS; std::string url; bool portrait = true; int gen = 0; };
+struct Result { std::string path, name, developer, year, about, image; int appid = 0; bool cover = false; bool coverOnly = false; };
 
 static std::mutex s_lock;
 static std::condition_variable s_wake;
@@ -122,6 +125,11 @@ static bool s_quit = false;
 static std::string s_searchTerm;                         // latest search asked for
 static std::vector<std::pair<int, std::string>> s_searchHits;
 static bool s_searchDone = false;
+static int s_coverGen = 0;                               // latest cover search asked for
+static std::vector<CoverPick> s_picks;
+static std::vector<std::string> s_coverNotes;
+static bool s_coversDone = false;
+static std::string s_sgdbKey;
 
 static std::string StripHtml( const std::string &in )
 {
@@ -196,6 +204,231 @@ static void SearchSteam( const std::string &term, std::vector<std::pair<int, std
 			if ( hits.size() < 8 ) hits.push_back( { ( int )it.num( "id" ), StripHtml( it.str( "name" ) ) } );
 }
 
+// ---------------------------------------------------------------------------
+// Cover art from several sources. Candidates are downloaded as small previews to
+// library\pick_<gen>_<n>.<ext>; the one picked is downloaded full size.
+//   Steam:       the library capsule (600x900) and the store header, by app id
+//                (or the first store search hit for the name).
+//   SteamGridDB: portrait grids; needs the user's own free API key (Settings).
+//   OpenRetro:   box art from openretro.org's game database (mostly Amiga and
+//                other retro systems); its pages are HTML, so this reads them.
+// ---------------------------------------------------------------------------
+static std::string ExtOf( const std::string &url )
+{
+	std::string u = url.substr( 0, url.find( '?' ) );
+	size_t dot = u.find_last_of( '.' ), slash = u.find_last_of( '/' );
+	std::string e = dot != std::string::npos && dot > slash ? u.substr( dot ) : "";
+	for ( auto &c : e ) c = ( char )tolower( ( unsigned char )c );
+	return e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".webp" ? e : ".jpg";
+}
+
+static bool SaveFile( const std::wstring &file, const std::string &data )
+{
+	FILE *f = _wfopen( file.c_str(), L"wb" );
+	if ( !f ) return false;
+	fwrite( data.data(), 1, data.size(), f );
+	fclose( f );
+	return true;
+}
+
+static void ClearPickFiles()
+{
+	std::wstring dir = ExeFolder() + L"library\\";
+	WIN32_FIND_DATAW fd;
+	HANDLE h = FindFirstFileW( ( dir + L"pick_*" ).c_str(), &fd );
+	if ( h == INVALID_HANDLE_VALUE ) return;
+	do DeleteFileW( ( dir + fd.cFileName ).c_str() ); while ( FindNextFileW( h, &fd ) );
+	FindClose( h );
+}
+
+// Downloads a preview and adds the candidate (if this search is still the latest)
+static bool AddPick( int gen, CoverPick p, const std::string &thumbUrl )
+{
+	{
+		std::lock_guard<std::mutex> l( s_lock );
+		if ( gen != s_coverGen || s_quit ) return false;
+	}
+	std::string data;
+	if ( !HttpGet( Wide( thumbUrl ), data ) ) return false;
+	static int counter = 0;
+	std::wstring dir = ExeFolder() + L"library\\";
+	CreateDirectoryW( dir.c_str(), nullptr );
+	std::wstring file = dir + L"pick_" + std::to_wstring( gen ) + L"_" + std::to_wstring( ++counter ) + Wide( ExtOf( thumbUrl ) );
+	if ( !SaveFile( file, data ) ) return false;
+	p.thumb = Utf8( file );
+	std::lock_guard<std::mutex> l( s_lock );
+	if ( gen != s_coverGen ) return false;
+	s_picks.push_back( p );
+	return true;
+}
+
+static void CoverNote( int gen, const std::string &note )
+{
+	Log( "Covers: %s", note.c_str() );
+	std::lock_guard<std::mutex> l( s_lock );
+	if ( gen == s_coverGen ) s_coverNotes.push_back( note );
+}
+
+static void CoversFromSteam( int gen, int appid, const std::string &term )
+{
+	std::string label = term;
+	if ( !appid )
+	{
+		std::vector<std::pair<int, std::string>> hits;
+		SearchSteam( term, hits );
+		if ( hits.empty() ) { CoverNote( gen, "Steam: nothing called \"" + term + "\"" ); return; }
+		appid = hits[ 0 ].first;
+		label = hits[ 0 ].second;
+	}
+	char url[ 256 ];
+	int found = 0;
+	const char *covers[] = {
+		"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%d/library_600x900.jpg",
+		"https://cdn.akamai.steamstatic.com/steam/apps/%d/library_600x900.jpg",
+	};
+	for ( const char *c : covers )
+	{
+		snprintf( url, sizeof( url ), c, appid );
+		if ( AddPick( gen, { "Steam", label, "", url, true }, url ) ) { ++found; break; }
+	}
+	snprintf( url, sizeof( url ), "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%d/header.jpg", appid );
+	if ( AddPick( gen, { "Steam", label, "", url, false }, url ) ) ++found;
+	if ( !found ) CoverNote( gen, "Steam: no art for \"" + label + "\"" );
+}
+
+static void CoversFromSteamGridDb( int gen, int appid, const std::string &term )
+{
+	std::string key;
+	{
+		std::lock_guard<std::mutex> l( s_lock );
+		key = s_sgdbKey;
+	}
+	if ( key.empty() ) { CoverNote( gen, "SteamGridDB: add your free API key in Settings to see its covers" ); return; }
+	std::wstring auth = L"Authorization: Bearer " + Wide( key ) + L"\r\n";
+	const std::wstring api = L"https://www.steamgriddb.com/api/v2";
+	const std::wstring query = L"?dimensions=600x900,342x482,660x930&mimes=image/png,image/jpeg&nsfw=false&humor=false";
+	std::string body, label = term;
+	DWORD status = 0;
+	bool ok = false;
+	Json grids;
+	// by Steam app id first, else the best name match
+	if ( appid && HttpGet( api + L"/grids/steam/" + std::to_wstring( appid ) + query, body, auth, &status ) )
+		grids = Json::parse( body, &ok );
+	if ( status == 401 || status == 403 ) { CoverNote( gen, "SteamGridDB didn't accept the API key (check it in Settings)" ); return; }
+	const Json *data = ok ? grids.get( "data" ) : nullptr;
+	if ( !data || data->a.empty() )
+	{
+		ok = false;
+		if ( !HttpGet( api + L"/search/autocomplete/" + UrlEncode( term ), body, auth, &status ) )
+		{
+			CoverNote( gen, status == 401 || status == 403 ? "SteamGridDB didn't accept the API key (check it in Settings)" : "SteamGridDB: couldn't search (HTTP " + std::to_string( status ) + ")" );
+			return;
+		}
+		Json found = Json::parse( body, &ok );
+		const Json *games = ok ? found.get( "data" ) : nullptr;
+		if ( !games || games->a.empty() ) { CoverNote( gen, "SteamGridDB: nothing called \"" + term + "\"" ); return; }
+		label = games->a[ 0 ].str( "name" );
+		int id = ( int )games->a[ 0 ].num( "id" );
+		ok = false;
+		if ( HttpGet( api + L"/grids/game/" + std::to_wstring( id ) + query, body, auth, &status ) ) grids = Json::parse( body, &ok );
+		data = ok ? grids.get( "data" ) : nullptr;
+	}
+	int added = 0;
+	if ( data )
+		for ( auto &g : data->a )
+		{
+			if ( added >= 8 ) break;
+			std::string full = g.str( "url" ), thumb = g.str( "thumb" );
+			if ( full.empty() ) continue;
+			if ( AddPick( gen, { "SteamGridDB", label, "", full, true }, thumb.empty() ? full : thumb ) ) ++added;
+		}
+	if ( !added ) CoverNote( gen, "SteamGridDB: no covers for \"" + label + "\"" );
+}
+
+static std::string Between( const std::string &s, size_t &at, const std::string &a, const std::string &b )
+{
+	size_t p = s.find( a, at );
+	if ( p == std::string::npos ) { at = std::string::npos; return ""; }
+	p += a.size();
+	size_t q = s.find( b, p );
+	if ( q == std::string::npos ) { at = std::string::npos; return ""; }
+	at = q + b.size();
+	return s.substr( p, q - p );
+}
+
+static void CoversFromOpenRetro( int gen, const std::string &term )
+{
+	// the site's own search: lower case words joined with +
+	std::wstring q;
+	std::string word;
+	auto flush = [ & ] { if ( !word.empty() ) { if ( !q.empty() ) q += L"+"; q += UrlEncode( word ); word.clear(); } };
+	for ( char c : term )
+	{
+		if ( c == ' ' || c == '-' || c == ':' ) flush();
+		else if ( c != '\'' ) word += ( char )tolower( ( unsigned char )c );
+	}
+	flush();
+	const std::string base = "https://openretro.org";
+	std::string page;
+	if ( q.empty() || !HttpGet( Wide( base ) + L"/browse?q=" + q + L"&unpublished=1", page ) )
+	{
+		CoverNote( gen, "OpenRetro: couldn't search" );
+		return;
+	}
+	int added = 0, looked = 0;
+	size_t at = 0;
+	while ( at != std::string::npos && looked < 5 && added < 4 )
+	{
+		size_t blk = page.find( "<div style='margin-bottom: 4px;'>", at );
+		if ( blk == std::string::npos ) break;
+		at = blk + 10;
+		std::string href = Between( page, at, "<a href=\"/", "\"" );
+		if ( at == std::string::npos ) break;
+		std::string title = StripHtml( Between( page, at, ">", "</a>" ) );
+		if ( at == std::string::npos ) break;
+		size_t sp = title.find( " <" );
+		if ( sp != std::string::npos ) title = title.substr( 0, sp );
+		while ( !title.empty() && title.back() == ' ' ) title.pop_back();
+		++looked;
+		std::string game;
+		if ( !HttpGet( Wide( base + "/" + href + "/edit" ), game ) ) continue;
+		size_t g = game.find( ">front_sha1</td>" );
+		if ( g == std::string::npos ) continue;
+		std::string img = Between( game, g, "<div><a href=\"", "\"" );
+		if ( img.empty() ) continue;
+		for ( size_t p; ( p = img.find( "&amp;" ) ) != std::string::npos; ) img.replace( p, 5, "&" );
+		if ( img.compare( 0, 4, "http" ) ) img = base + ( img[ 0 ] == '/' ? "" : "/" ) + img;
+		img += img.find( '?' ) == std::string::npos ? "?s=512" : "&s=512";
+		if ( AddPick( gen, { "OpenRetro", title.empty() ? term : title, "", img, true }, img ) ) ++added;
+	}
+	if ( !added ) CoverNote( gen, "OpenRetro: no box art for \"" + term + "\"" );
+}
+
+static void FindCoversJob( const Job &job )
+{
+	CoversFromSteam( job.gen, job.appid, job.name );
+	CoversFromSteamGridDb( job.gen, job.appid, job.name );
+	CoversFromOpenRetro( job.gen, job.name );
+	std::lock_guard<std::mutex> l( s_lock );
+	if ( job.gen == s_coverGen ) s_coversDone = true;
+}
+
+static void UseCoverJob( const Job &job, Result &r )
+{
+	r.path = job.path;
+	r.coverOnly = true;
+	std::string data;
+	if ( !HttpGet( Wide( job.url ), data ) ) { Log( "Cover download failed: %s", job.url.c_str() ); return; }
+	std::wstring dir = ExeFolder() + L"library\\";
+	CreateDirectoryW( dir.c_str(), nullptr );
+	unsigned h = 2166136261u;
+	for ( unsigned char c : job.url ) h = ( h ^ c ) * 16777619u;
+	wchar_t name[ 40 ];
+	swprintf( name, 40, L"cover_%08x", h );
+	std::wstring file = dir + name + Wide( ExtOf( job.url ) );
+	if ( SaveFile( file, data ) ) { r.image = Utf8( file ); r.cover = job.portrait; }
+}
+
 static void WorkerMain()
 {
 	for ( ;; )
@@ -208,7 +441,16 @@ static void WorkerMain()
 			job = s_jobs.front();
 			s_jobs.pop_front();
 		}
-		if ( job.search )
+		if ( job.kind == JOB_COVERS ) { FindCoversJob( job ); continue; }
+		if ( job.kind == JOB_USECOVER )
+		{
+			Result r;
+			UseCoverJob( job, r );
+			std::lock_guard<std::mutex> l( s_lock );
+			s_done.push_back( r );
+			continue;
+		}
+		if ( job.kind == JOB_SEARCH )
 		{
 			std::vector<std::pair<int, std::string>> hits;
 			SearchSteam( job.name, hits );
@@ -227,12 +469,77 @@ static void Queue( const Job &job )
 {
 	if ( !s_worker.joinable() ) s_worker = std::thread( WorkerMain );
 	std::lock_guard<std::mutex> l( s_lock );
-	if ( job.search ) { s_searchTerm = job.name; s_searchDone = false; s_searchHits.clear(); s_jobs.push_front( job ); }
+	if ( job.kind == JOB_SEARCH ) { s_searchTerm = job.name; s_searchDone = false; s_searchHits.clear(); s_jobs.push_front( job ); }
+	else if ( job.kind == JOB_COVERS )
+	{
+		// drop older cover searches still waiting
+		s_jobs.erase( std::remove_if( s_jobs.begin(), s_jobs.end(), []( const Job &j ) { return j.kind == JOB_COVERS; } ), s_jobs.end() );
+		s_jobs.push_front( job );
+	}
 	else s_jobs.push_back( job );
 	s_wake.notify_one();
 }
 
-void Library::Search( const std::string &name ) { Queue( { "", name, 0, true } ); }
+void Library::Search( const std::string &name ) { Queue( { "", name, 0, JOB_SEARCH } ); }
+
+void Library::FindCovers( int i, const std::string &term )
+{
+	if ( i < 0 || i >= ( int )s_games.size() ) return;
+	Job job;
+	job.kind = JOB_COVERS;
+	job.path = s_games[ i ].path;
+	job.name = term;
+	job.appid = s_games[ i ].appid;
+	{
+		std::lock_guard<std::mutex> l( s_lock );
+		job.gen = ++s_coverGen;
+		s_picks.clear();
+		s_coverNotes.clear();
+		s_coversDone = false;
+	}
+	ClearPickFiles();
+	Queue( job );
+}
+
+bool Library::CoverResults( std::vector<CoverPick> &out, std::vector<std::string> &notes )
+{
+	std::lock_guard<std::mutex> l( s_lock );
+	out = s_picks;
+	notes = s_coverNotes;
+	return s_coversDone;
+}
+
+void Library::UseCover( int i, const CoverPick &pick )
+{
+	if ( i < 0 || i >= ( int )s_games.size() ) return;
+	Job job;
+	job.kind = JOB_USECOVER;
+	job.path = s_games[ i ].path;
+	job.url = pick.url;
+	job.portrait = pick.portrait;
+	Queue( job );
+}
+
+void Library::SetSteamGridDbKey( const std::string &key )
+{
+	std::lock_guard<std::mutex> l( s_lock );
+	s_sgdbKey = key;
+}
+
+void Library::TestCovers( const std::string &term )
+{
+	Job job;
+	job.kind = JOB_COVERS;
+	job.name = term;
+	{
+		std::lock_guard<std::mutex> l( s_lock );
+		job.gen = ++s_coverGen;
+	}
+	FindCoversJob( job );
+	std::lock_guard<std::mutex> l( s_lock );
+	for ( auto &p : s_picks ) Log( "Cover: %s \"%s\" %s -> %s", p.source.c_str(), p.label.c_str(), p.url.c_str(), p.thumb.c_str() );
+	Log( "Covers: %d found for \"%s\"", ( int )s_picks.size(), term.c_str() );
+}
 
 bool Library::SearchResults( std::vector<std::pair<int, std::string>> &out )
 {
@@ -416,6 +723,7 @@ bool Library::Poll()
 		for ( auto &g : s_games )
 		{
 			if ( g.path != r.path ) continue;
+			if ( r.coverOnly ) { if ( !r.image.empty() ) { g.image = r.image; g.cover = r.cover; } continue; }
 			g.looked = true;
 			if ( !r.appid ) continue;
 			g.appid = r.appid;

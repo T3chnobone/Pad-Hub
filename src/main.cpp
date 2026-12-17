@@ -57,6 +57,25 @@ static std::wstring Widen( const std::string &s )
 	return w;
 }
 
+static std::string Narrow( const std::wstring &w )
+{
+	if ( w.empty() ) return "";
+	int n = WideCharToMultiByte( CP_UTF8, 0, w.c_str(), ( int )w.size(), nullptr, 0, nullptr, nullptr );
+	std::string s( n, 0 );
+	WideCharToMultiByte( CP_UTF8, 0, w.c_str(), ( int )w.size(), &s[ 0 ], n, nullptr, nullptr );
+	return s;
+}
+
+static std::string ClipboardText()
+{
+	std::string out;
+	if ( !OpenClipboard( nullptr ) ) return out;
+	if ( HANDLE h = GetClipboardData( CF_UNICODETEXT ) )
+		if ( const wchar_t *w = ( const wchar_t * )GlobalLock( h ) ) { out = Narrow( w ); GlobalUnlock( h ); }
+	CloseClipboard();
+	return out;
+}
+
 static std::wstring ExeDir()
 {
 	wchar_t path[ MAX_PATH ];
@@ -315,7 +334,7 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_JOINPICK };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
 static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
@@ -745,6 +764,7 @@ static void DrawToggle( int x, int y, int w, bool on, const std::string &label, 
 	g_hits.push_back( { r, HIT_TOGGLE, "", which } );
 }
 
+static std::string g_sgdbNote;
 static void DrawSettings( int winW, int winH )
 {
 	int viewH = winH - kHeaderH;
@@ -812,6 +832,33 @@ static void DrawSettings( int winW, int winH )
 	DrawToggle( x, y, w, StartupEnabled(), "Start with Windows", 2 );
 	y += 42;
 
+	y += 10;
+	UIText( "Cover art", x, y, 19, true, kText );
+	y += 32;
+	UIText( "\"Change cover art\" on a game shows covers from Steam, OpenRetro and SteamGridDB.", x, y, 15, false, kMuted, 0, w );
+	UIText( "SteamGridDB needs your own free API key: sign in there, copy the key, then paste it here.", x, y + 20, 15, false, kMuted, 0, w );
+	y += 52;
+	{
+		std::string key = g_hub.Setting( "steamgriddb_key" );
+		std::string state = key.empty() ? "SteamGridDB key: not set" : "SteamGridDB key: set (ends in " + key.substr( key.size() - std::min<size_t>( 4, key.size() ) ) + ")";
+		UIText( state, x, y + 6, 15, true, key.empty() ? kMuted : kText, 0, 300 );
+		int bx = x + 300;
+		const char *labels[ 3 ] = { "Paste key", "Remove", "Get a key" };
+		for ( int i = 0; i < 3; ++i )
+		{
+			if ( i == 1 && key.empty() ) continue;
+			SDL_Rect r = { bx, y, i == 2 ? 110 : 100, 30 };
+			FillRound( r.x, r.y, r.w, r.h, 15, i == 0 ? ( Hover( r ) ? Rgba( 70, 170, 100 ) : kAccent ) : ( Hover( r ) ? kCardHi : Rgba( 44, 48, 60 ) ) );
+			UIText( labels[ i ], r.x + r.w / 2, r.y + 6, 14, true, i == 0 ? Rgba( 10, 30, 14 ) : kText, 1 );
+			g_hits.push_back( { r, HIT_SGDB, "", i } );
+			bx += r.w + 8;
+		}
+		y += 38;
+		if ( !g_sgdbNote.empty() ) { UIText( g_sgdbNote, x, y, 13, false, kMuted, 0, w ); y += 22; }
+		UIText( "The key is kept in pad-hub.ini next to Pad Hub, on this PC only.", x, y, 13, false, kMuted, 0, w );
+		y += 30;
+	}
+
 	g_contentH = y + g_scroll - kHeaderH + 16;
 	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
@@ -868,6 +915,8 @@ static int g_typeFor = 0;                   // typing: 0 the name, 1 a Steam sea
 static std::string g_typeText;
 static bool g_typeShift = true;
 static int g_menuGame = -1;                 // game options menu open for this library index
+static int g_coverGame = -1;                // cover art picker open for this library index
+static std::string g_coverTerm;             // what the cover sources were searched for
 static bool g_padNav = false;               // last input came from a pad: show the focus ring
 struct FocusKey { int kind = -1, arg = 0, arg2 = 0; };
 static FocusKey g_focus;
@@ -904,6 +953,13 @@ static void FinishTyping()
 	while ( !t.empty() && t.front() == ' ' ) t.erase( 0, 1 );
 	if ( t.empty() ) return;
 	SDL_StopTextInput();
+	if ( g_typeFor == 2 )   // cover art search
+	{
+		g_addStep = 0;
+		g_coverTerm = t;
+		Library::FindCovers( g_coverGame, t );
+		return;
+	}
 	if ( g_typeFor == 0 )
 	{
 		g_addName = t;
@@ -916,7 +972,7 @@ static void FinishTyping()
 static void TypeBack()   // leave typing without using it
 {
 	SDL_StopTextInput();
-	g_addStep = g_typeFor == 0 ? 1 : 2;
+	g_addStep = g_typeFor == 2 ? 0 : g_typeFor == 0 ? 1 : 2;
 }
 
 static void TypeChar( const std::string &c )
@@ -1054,7 +1110,7 @@ static void DrawAddPicker( int winW, int winH )
 	}
 	else
 	{
-		UIText( g_typeFor == 0 ? "Type the game's name" : "Search Steam for", x + 20, cy, 19, true, kText, 0, w - 40 );
+		UIText( g_typeFor == 0 ? "Type the game's name" : g_typeFor == 2 ? "Search cover art for" : "Search Steam for", x + 20, cy, 19, true, kText, 0, w - 40 );
 		cy += 40;
 		SDL_Rect box = { x + 20, cy, w - 40, 40 };
 		FillRound( box.x, box.y, box.w, box.h, 8, Rgba( 18, 20, 26 ) );
@@ -1095,12 +1151,100 @@ static void DrawGameMenu( int winW, int winH )
 	if ( g_menuGame < 0 || g_menuGame >= ( int )games.size() ) { g_menuGame = -1; return; }
 	g_hits.clear();
 	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
-	int w = std::min( 360, winW - 32 ), h = 70 + 4 * 42 + 10;
+	int w = std::min( 360, winW - 32 ), h = 70 + 5 * 42 + 10;
 	int x = ( winW - w ) / 2, y = ( winH - h ) / 2;
 	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
 	UIText( games[ g_menuGame ].name, x + 20, y + 18, 19, true, kText, 0, w - 40 );
-	static const char *items[ 4 ] = { "Launch", "Scrape (pick name and Steam entry again)", "Remove from library", "Close" };
-	for ( int i = 0; i < 4; ++i ) PanelButton( { x + 20, y + 60 + i * 42, w - 40, 36 }, items[ i ], HIT_GMENU, i, i == 0 );
+	static const char *items[ 5 ] = { "Launch", "Scrape (pick name and Steam entry again)", "Change cover art", "Remove from library", "Close" };
+	for ( int i = 0; i < 5; ++i ) PanelButton( { x + 20, y + 60 + i * 42, w - 40, 36 }, items[ i ], HIT_GMENU, i, i == 0 );
+}
+
+
+// Cover art picker: candidates from Steam, SteamGridDB and OpenRetro side by side
+static void StartCovers( int i )
+{
+	auto &games = Library::Games();
+	if ( i < 0 || i >= ( int )games.size() ) return;
+	g_coverGame = i;
+	g_coverTerm = games[ i ].name;
+	Library::FindCovers( i, g_coverTerm );
+}
+
+struct PickTex { SDL_Texture *tex = nullptr; int w = 0, h = 0; };
+static std::unordered_map<std::string, PickTex> g_pickTex;
+
+static PickTex &PickPreview( const CoverPick &pk, int boxW, int boxH )
+{
+	std::string key = pk.thumb + "@" + std::to_string( ( int )( g_drawScale * 100 ) );
+	auto it = g_pickTex.find( key );
+	if ( it != g_pickTex.end() ) return it->second;
+	if ( g_pickTex.size() > 120 )
+	{
+		for ( auto &kv : g_pickTex ) if ( kv.second.tex ) SDL_DestroyTexture( kv.second.tex );
+		g_pickTex.clear();
+	}
+	PickTex t;
+	int w = boxW, h = pk.portrait ? boxH : boxW * 215 / 460;
+	Image img;
+	if ( LoadImageFile( Widen( pk.thumb ), ( int )lroundf( w * g_drawScale ), ( int )lroundf( h * g_drawScale ), img ) )
+	{
+		t.tex = MakeTexture( img.px.data(), img.w, img.h );
+		t.w = w; t.h = h;
+	}
+	return g_pickTex[ key ] = t;
+}
+
+static void DrawCoverPicker( int winW, int winH )
+{
+	auto &games = Library::Games();
+	if ( g_coverGame < 0 || g_coverGame >= ( int )games.size() ) { g_coverGame = -1; return; }
+	g_hits.clear();
+	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
+	std::vector<CoverPick> picks;
+	std::vector<std::string> notes;
+	bool done = Library::CoverResults( picks, notes );
+	const int tw = 120, th = 180, gap = 14, cellH = th + 34;
+	int w = std::min( 6 * ( tw + gap ) - gap + 40, winW - 32 );
+	int cols = std::max( 1, ( w - 40 + gap ) / ( tw + gap ) );
+	int rows = std::max( 1, ( ( int )picks.size() + cols - 1 ) / cols );
+	int maxRows = std::max( 1, ( winH - 260 - ( int )notes.size() * 18 ) / ( cellH + gap ) );
+	rows = std::min( rows, maxRows );
+	int h = 84 + ( int )notes.size() * 18 + rows * ( cellH + gap ) + 60;
+	int x = ( winW - w ) / 2, y = std::max( 16, ( winH - h ) / 2 );
+	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
+	UIText( "Cover art for " + games[ g_coverGame ].name, x + 20, y + 18, 19, true, kText, 0, w - 40 );
+	std::string status = !done ? "Looking on Steam, SteamGridDB and OpenRetro for \"" + g_coverTerm + "\"..." :
+		picks.empty() ? "Nothing found for \"" + g_coverTerm + "\"." : "Pick one. Results for \"" + g_coverTerm + "\".";
+	UIText( status, x + 20, y + 48, 13, false, kMuted, 0, w - 40 );
+	int cy = y + 72;
+	for ( auto &n : notes ) { UIText( n, x + 20, cy, 12, false, Rgba( 220, 170, 90 ), 0, w - 40 ); cy += 18; }
+	cy += 6;
+	int shown = std::min( ( int )picks.size(), rows * cols );
+	for ( int i = 0; i < shown; ++i )
+	{
+		int cx = x + 20 + ( i % cols ) * ( tw + gap ), ry = cy + ( i / cols ) * ( cellH + gap );
+		SDL_Rect cell = { cx, ry, tw, cellH };
+		bool hov = Hover( cell );
+		if ( hov ) FillRound( cx - 3, ry - 3, tw + 6, th + 6, 10, kAccent );
+		FillRound( cx, ry, tw, th, 8, kCard );
+		PickTex &t = PickPreview( picks[ i ], tw, th );
+		if ( t.tex )
+		{
+			SDL_FRect dst = { ( float )cx, ( float )( ry + ( th - t.h ) / 2 ), ( float )t.w, ( float )t.h };
+			SDL_RenderCopyF( g_ren, t.tex, nullptr, &dst );
+		}
+		UIText( picks[ i ].source, cx + 2, ry + th + 4, 12, true, kText, 0, tw - 4 );
+		UIText( picks[ i ].label, cx + 2, ry + th + 19, 11, false, kMuted, 0, tw - 4 );
+		g_hits.push_back( { cell, HIT_COVERPICK, "", i } );
+	}
+	SDL_Rect more = { x + 20, y + h - 46, 230, 30 };
+	FillRound( more.x, more.y, more.w, more.h, 15, Hover( more ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Search for a different name...", more.x + more.w / 2, more.y + 6, 14, true, kText, 1 );
+	g_hits.push_back( { more, HIT_COVERMORE, "", 0 } );
+	SDL_Rect cancel = { x + w - 110, y + h - 46, 90, 30 };
+	FillRound( cancel.x, cancel.y, cancel.w, cancel.h, 15, Hover( cancel ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Cancel", cancel.x + cancel.w / 2, cancel.y + 6, 14, true, kText, 1 );
+	g_hits.push_back( { cancel, HIT_COVERCLOSE, "", 0 } );
 }
 
 // Face-button hints, bottom right: a diamond of four dots with the button's position lit
@@ -1135,7 +1279,7 @@ static bool NavActive() { return g_uiMode == UI_FULL && g_tab == 0; }
 
 static bool Navigable( const Hit &h )
 {
-	if ( g_addStep || g_menuGame >= 0 ) return true;   // everything in an open panel
+	if ( g_addStep || g_menuGame >= 0 || g_coverGame >= 0 ) return true;   // everything in an open panel
 	return h.kind == HIT_GADD || h.kind == HIT_GLAUNCH;
 }
 
@@ -1205,6 +1349,7 @@ static void PadButton( int b )
 		if ( g_addStep == 2 ) g_addStep = 1;
 		else if ( g_addStep == 1 ) CloseAdd();
 		else if ( g_menuGame >= 0 ) g_menuGame = -1;
+		else if ( g_coverGame >= 0 ) g_coverGame = -1;
 		else
 		{
 			int cur = FocusIndex();
@@ -1234,7 +1379,7 @@ static void DrawPadOverlay( int winW, int winH )
 	if ( !g_fullscreen && !g_padNav ) return;
 	std::vector<std::pair<int, std::string>> hints;
 	if ( g_addStep == 3 ) hints = { { 0, "Type" }, { 1, "Delete" }, { 2, "Space" }, { 3, "Done" } };
-	else if ( g_addStep || g_menuGame >= 0 ) hints = { { 0, "Select" }, { 1, "Back" } };
+	else if ( g_addStep || g_menuGame >= 0 || g_coverGame >= 0 ) hints = { { 0, "Select" }, { 1, "Back" } };
 	else
 	{
 		int cur = FocusIndex();
@@ -1363,6 +1508,7 @@ static void DrawHome( int winW, int winH, Uint32 now )
 	DrawHeader( winW );
 	if ( g_addStep ) DrawAddPicker( winW, winH );
 	else if ( g_menuGame >= 0 ) DrawGameMenu( winW, winH );
+	else if ( g_coverGame >= 0 ) DrawCoverPicker( winW, winH );
 	DrawPadOverlay( winW, winH );
 }
 
@@ -1499,9 +1645,32 @@ static void OnMouseDown( int mx, int my )
 			g_menuGame = -1;
 			if ( h.arg == 0 ) Library::Launch( g );
 			else if ( h.arg == 1 ) StartScrape( g );
-			else if ( h.arg == 2 ) Library::Remove( g );
+			else if ( h.arg == 2 ) StartCovers( g );
+			else if ( h.arg == 3 ) Library::Remove( g );
 			return;
 		}
+		case HIT_COVERPICK:
+		{
+			std::vector<CoverPick> picks;
+			std::vector<std::string> notes;
+			Library::CoverResults( picks, notes );
+			if ( h.arg >= 0 && h.arg < ( int )picks.size() ) Library::UseCover( g_coverGame, picks[ h.arg ] );
+			g_coverGame = -1;
+			return;
+		}
+		case HIT_COVERMORE: StartTyping( 2, g_coverTerm ); return;
+		case HIT_COVERCLOSE: g_coverGame = -1; return;
+		case HIT_SGDB:
+			if ( h.arg == 0 )
+			{
+				std::string k = ClipboardText(), key;
+				for ( char c : k ) if ( isalnum( ( unsigned char )c ) ) key += c;
+				if ( key.size() >= 16 && key.size() <= 128 ) { g_hub.SetSetting( "steamgriddb_key", key ); Library::SetSteamGridDbKey( key ); g_sgdbNote = "Key saved."; }
+				else g_sgdbNote = "The clipboard doesn't hold an API key. Copy it from SteamGridDB first.";
+			}
+			else if ( h.arg == 1 ) { g_hub.SetSetting( "steamgriddb_key", "" ); Library::SetSteamGridDbKey( "" ); g_sgdbNote = "Key removed."; }
+			else ShellExecuteW( nullptr, L"open", L"https://www.steamgriddb.com/profile/preferences/api", nullptr, nullptr, SW_SHOWNORMAL );
+			return;
 		case HIT_GLAUNCH: Library::Launch( h.arg ); return;
 		case HIT_GDEL: Library::Remove( h.arg ); return;
 		case HIT_TOGGLE:
@@ -1864,6 +2033,14 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	std::wstring snapshot;
 	for ( int i = 1; i < argc; ++i )
 	{
+		// --test-covers "name" [steamgriddb key]: log what each cover source finds, then exit
+		if ( !wcscmp( argv[ i ], L"--test-covers" ) && i + 1 < argc )
+		{
+			if ( i + 2 < argc ) Library::SetSteamGridDbKey( Narrow( argv[ i + 2 ] ) );
+			Library::TestCovers( Narrow( argv[ i + 1 ] ) );
+			Library::Shutdown();
+			return 0;
+		}
 		if ( !wcscmp( argv[ i ], L"--background" ) ) background = true;
 		else if ( !wcscmp( argv[ i ], L"--quit" ) ) quit = true;
 		else if ( !wcscmp( argv[ i ], L"--demo" ) ) demo = true;
@@ -1978,6 +2155,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	g_taskbarCreated = RegisterWindowMessageW( L"TaskbarCreated" );
 	AddTrayIcon();
 	Library::Load();
+	Library::SetSteamGridDbKey( g_hub.Setting( "steamgriddb_key" ) );
 	ApplyUiMode();
 	ApplyAnchor( true );
 
@@ -2005,7 +2183,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 				int mx = ( int )( e.button.x / g_drawScale ), my = ( int )( e.button.y / g_drawScale );
 				g_padNav = false;
 				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( mx, my );
-				else if ( e.button.button == 3 && !g_addStep && g_menuGame < 0 )   // right-click a game: its options
+				else if ( e.button.button == 3 && !g_addStep && g_menuGame < 0 && g_coverGame < 0 )   // right-click a game: its options
 					for ( auto &h : g_hits )
 						if ( h.kind == HIT_GLAUNCH && Inside( h.r, mx, my ) ) { g_menuGame = h.arg; break; }
 				break;
@@ -2040,11 +2218,13 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 				else if ( g_addStep == 3 )   // typing a name or search
 				{
 					if ( e.key.sym == 8 ) TypeBackspace();
+					else if ( e.key.sym == 'v' && ( e.key.mod & 0x00C0 ) ) { std::string c = ClipboardText(); for ( char ch : c ) if ( ch >= 32 || ch < 0 ) TypeChar( std::string( 1, ch ) ); }
 					else if ( e.key.sym == 13 || e.key.sym == 0x40000058 ) FinishTyping();
 					else if ( e.key.sym == 27 ) TypeBack();
 				}
 				else if ( e.key.sym == 27 && g_addStep ) CloseAdd();   // Esc closes the add-game picker
 				else if ( e.key.sym == 27 && g_menuGame >= 0 ) g_menuGame = -1;
+				else if ( e.key.sym == 27 && g_coverGame >= 0 ) g_coverGame = -1;
 				else if ( e.key.sym == 27 && g_fullscreen && g_editPerson < 0 ) ToggleFullscreen();   // Esc leaves full screen
 				if ( g_editPerson >= 0 )
 				{
