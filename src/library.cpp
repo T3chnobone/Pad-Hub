@@ -106,19 +106,11 @@ static std::wstring UrlEncode( const std::string &s )
 	return o;
 }
 
-// lower-case letters and digits only, for loose name matching
-static std::string Squash( const std::string &s )
-{
-	std::string o;
-	for ( unsigned char c : s ) if ( isalnum( c ) ) o += ( char )tolower( c );
-	return o;
-}
-
 // ---------------------------------------------------------------------------
 // Steam lookup (background thread): store search for a name, then app details.
 // Uses the Steam store's public JSON endpoints.
 // ---------------------------------------------------------------------------
-struct Job { std::string path, name; int appid; };
+struct Job { std::string path, name; int appid; bool search = false; };
 struct Result { std::string path, name, developer, year, about, image; int appid = 0; bool cover = false; };
 
 static std::mutex s_lock;
@@ -127,6 +119,9 @@ static std::deque<Job> s_jobs;
 static std::vector<Result> s_done;
 static std::thread s_worker;
 static bool s_quit = false;
+static std::string s_searchTerm;                         // latest search asked for
+static std::vector<std::pair<int, std::string>> s_searchHits;
+static bool s_searchDone = false;
 
 static std::string StripHtml( const std::string &in )
 {
@@ -144,26 +139,7 @@ static void Lookup( const Job &job, Result &r )
 	int appid = job.appid;
 	std::string body;
 	bool ok = false;
-	if ( !appid )
-	{
-		std::wstring url = L"https://store.steampowered.com/api/storesearch/?l=english&cc=GB&term=" + UrlEncode( job.name );
-		if ( HttpGet( url, body ) )
-		{
-			Json j = Json::parse( body, &ok );
-			std::string want = Squash( job.name );
-			if ( const Json *items = ok ? j.get( "items" ) : nullptr )
-				for ( auto &it : items->a )
-				{
-					std::string got = Squash( it.str( "name" ) );
-					if ( !want.empty() && !got.empty() && ( got.find( want ) != std::string::npos || want.find( got ) != std::string::npos ) )
-					{
-						appid = ( int )it.num( "id" );
-						break;
-					}
-				}
-		}
-	}
-	if ( !appid ) { Log( "Steam: no match for \"%s\"", job.name.c_str() ); return; }
+	if ( !appid ) return;   // the user chose no Steam entry
 	r.appid = appid;
 	std::wstring id = std::to_wstring( appid );
 	if ( HttpGet( L"https://store.steampowered.com/api/appdetails?l=english&appids=" + id, body ) )
@@ -209,6 +185,17 @@ static void Lookup( const Job &job, Result &r )
 	Log( "Steam: \"%s\" is app %d (%s)", job.name.c_str(), appid, r.name.c_str() );
 }
 
+static void SearchSteam( const std::string &term, std::vector<std::pair<int, std::string>> &hits )
+{
+	std::string body;
+	bool ok = false;
+	if ( !HttpGet( L"https://store.steampowered.com/api/storesearch/?l=english&cc=GB&term=" + UrlEncode( term ), body ) ) return;
+	Json j = Json::parse( body, &ok );
+	if ( const Json *items = ok ? j.get( "items" ) : nullptr )
+		for ( auto &it : items->a )
+			if ( hits.size() < 8 ) hits.push_back( { ( int )it.num( "id" ), StripHtml( it.str( "name" ) ) } );
+}
+
 static void WorkerMain()
 {
 	for ( ;; )
@@ -221,6 +208,14 @@ static void WorkerMain()
 			job = s_jobs.front();
 			s_jobs.pop_front();
 		}
+		if ( job.search )
+		{
+			std::vector<std::pair<int, std::string>> hits;
+			SearchSteam( job.name, hits );
+			std::lock_guard<std::mutex> l( s_lock );
+			if ( job.name == s_searchTerm ) { s_searchHits = hits; s_searchDone = true; }
+			continue;
+		}
 		Result r;
 		Lookup( job, r );
 		std::lock_guard<std::mutex> l( s_lock );
@@ -228,12 +223,22 @@ static void WorkerMain()
 	}
 }
 
-static void Queue( const LibGame &g )
+static void Queue( const Job &job )
 {
 	if ( !s_worker.joinable() ) s_worker = std::thread( WorkerMain );
 	std::lock_guard<std::mutex> l( s_lock );
-	s_jobs.push_back( { g.path, g.name, g.appid } );
+	if ( job.search ) { s_searchTerm = job.name; s_searchDone = false; s_searchHits.clear(); s_jobs.push_front( job ); }
+	else s_jobs.push_back( job );
 	s_wake.notify_one();
+}
+
+void Library::Search( const std::string &name ) { Queue( { "", name, 0, true } ); }
+
+bool Library::SearchResults( std::vector<std::pair<int, std::string>> &out )
+{
+	std::lock_guard<std::mutex> l( s_lock );
+	out = s_searchHits;
+	return s_searchDone;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,14 +260,13 @@ static std::wstring VersionString( const std::wstring &exe, const wchar_t *field
 	return val;
 }
 
-void Library::Add( const std::wstring &path )
+std::vector<std::string> Library::NameOptions( const std::wstring &path, int *steamAppId )
 {
-	LibGame g;
-	g.path = Utf8( path );
+	std::vector<std::wstring> opts;
 	size_t slash = path.find_last_of( L"\\/" ), dot = path.find_last_of( L'.' );
 	std::wstring stem = path.substr( slash + 1, ( dot != std::wstring::npos && dot > slash ? dot : path.size() ) - slash - 1 );
-	std::wstring ext = dot != std::wstring::npos ? path.substr( dot ) : L"";
-	std::wstring name = stem;
+	std::wstring ext = dot != std::wstring::npos && dot > slash ? path.substr( dot ) : L"";
+	*steamAppId = 0;
 	if ( !_wcsicmp( ext.c_str(), L".url" ) )
 	{
 		// Steam shortcut: URL=steam://rungameid/<appid>
@@ -271,20 +275,53 @@ void Library::Add( const std::wstring &path )
 		{
 			char line[ 512 ];
 			while ( fgets( line, sizeof( line ), f ) )
-				if ( const char *p = strstr( line, "steam://rungameid/" ) ) g.appid = atoi( p + 18 );
+				if ( const char *p = strstr( line, "steam://rungameid/" ) ) *steamAppId = atoi( p + 18 );
 			fclose( f );
 		}
 	}
-	else if ( !_wcsicmp( ext.c_str(), L".exe" ) )
+	if ( !_wcsicmp( ext.c_str(), L".exe" ) )
 	{
-		std::wstring product = VersionString( path, L"ProductName" ), desc = VersionString( path, L"FileDescription" );
-		if ( !desc.empty() && desc.size() > 3 ) name = desc;
-		else if ( !product.empty() && product.size() > 3 ) name = product;
+		opts.push_back( VersionString( path, L"ProductName" ) );
+		opts.push_back( VersionString( path, L"FileDescription" ) );
 	}
-	g.name = Utf8( name );
+	// the game's folder, skipping folders like bin / Binaries / Win64
+	std::wstring dir = slash != std::wstring::npos ? path.substr( 0, slash ) : L"";
+	for ( int up = 0; up < 3 && !dir.empty(); ++up )
+	{
+		size_t s2 = dir.find_last_of( L"\\/" );
+		std::wstring folder = dir.substr( s2 == std::wstring::npos ? 0 : s2 + 1 );
+		static const wchar_t *skip[] = { L"bin", L"bin32", L"bin64", L"binaries", L"win32", L"win64", L"x64", L"x86", L"game", L"release" };
+		bool generic = folder.size() <= 2 || folder.find( L':' ) != std::wstring::npos;
+		for ( auto *k : skip ) if ( !_wcsicmp( folder.c_str(), k ) ) generic = true;
+		if ( !generic ) { opts.push_back( folder ); break; }
+		if ( s2 == std::wstring::npos ) break;
+		dir = dir.substr( 0, s2 );
+	}
+	opts.push_back( stem );
+
+	std::vector<std::string> out;
+	for ( auto &o : opts )
+	{
+		std::string u = Utf8( o );
+		while ( !u.empty() && u.back() == ' ' ) u.pop_back();
+		if ( u.size() < 2 ) continue;
+		bool dup = false;
+		for ( auto &e : out ) if ( _stricmp( e.c_str(), u.c_str() ) == 0 ) dup = true;
+		if ( !dup ) out.push_back( u );
+	}
+	return out;
+}
+
+void Library::Add( const std::wstring &path, const std::string &name, int appid )
+{
+	LibGame g;
+	g.path = Utf8( path );
+	g.name = name;
+	g.appid = appid;
+	g.looked = appid == 0;
 	s_games.push_back( g );
 	Save();
-	Queue( g );
+	if ( appid ) Queue( { g.path, g.name, appid } );
 }
 
 // ---------------------------------------------------------------------------
@@ -314,7 +351,7 @@ void Library::Load()
 			g.cover = gj.num( "cover" ) != 0;
 			if ( g.path.empty() ) continue;
 			s_games.push_back( g );
-			if ( !g.looked ) Queue( g );   // retry lookups that never finished
+			if ( !g.looked && g.appid ) Queue( { g.path, g.name, g.appid } );   // retry details that never arrived
 		}
 }
 
@@ -370,7 +407,6 @@ bool Library::Poll()
 			g.looked = true;
 			if ( !r.appid ) continue;
 			g.appid = r.appid;
-			if ( !r.name.empty() ) g.name = r.name;
 			g.developer = r.developer; g.year = r.year; g.about = r.about;
 			if ( !r.image.empty() ) { g.image = r.image; g.cover = r.cover; }
 		}

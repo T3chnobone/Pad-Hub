@@ -314,7 +314,7 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
 static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
@@ -340,6 +340,8 @@ static const AnchorDef kAnchors[ 9 ] = {
 };
 static const int kAnchorNone = 4;
 static void ApplyAnchor( bool startup = false );
+static bool g_fullscreen = false;   // big-screen mode: borderless, covers the taskbar
+static void ToggleFullscreen();
 static float DpiScale();
 static void LoadPics( float scale );
 static bool StartupEnabled();
@@ -572,6 +574,22 @@ static void DrawHeader( int winW )
 		g_hits.push_back( { r, HIT_TAB, "", t } );
 		tx += w + 6;
 	}
+	// full-screen button, top right: four corner brackets (pointing in once full screen)
+	{
+		SDL_Rect fb = { winW - 16 - 34, 9, 34, 26 };
+		FillRound( fb.x, fb.y, fb.w, fb.h, 8, Hover( fb ) ? Rgba( 60, 66, 84 ) : Rgba( 36, 40, 52 ) );
+		SDL_Color c = Hover( fb ) ? kText : Rgba( 200, 205, 218 );
+		int bx = fb.x + 9, by = fb.y + 6, bw = 16, bh = 14, t = 2, l = 5;
+		for ( int corner = 0; corner < 4; ++corner )
+		{
+			int sxn = ( corner & 1 ) ? -1 : 1, syn = ( corner & 2 ) ? -1 : 1;   // direction towards the centre
+			int px = ( corner & 1 ) ? bx + bw - t : bx, py = ( corner & 2 ) ? by + bh - t : by;   // corner square
+			if ( g_fullscreen ) { px += sxn * ( l - t ); py += syn * ( l - t ); sxn = -sxn; syn = -syn; }   // corner moved in, arms point out
+			Fill( sxn > 0 ? px : px - l + t, py, l, t, c );   // horizontal arm
+			Fill( px, syn > 0 ? py : py - l + t, t, l, c );   // vertical arm
+		}
+		g_hits.push_back( { fb, HIT_FULLSCREEN, "", 0 } );
+	}
 	if ( g_uiMode == UI_MINIMAL ) return;   // just the tabs
 	std::string sub;
 	SDL_Color subc = kMuted;
@@ -592,7 +610,7 @@ static void DrawHeader( int winW )
 
 	// right side: menu owner and team scores, left out when a narrow window has no room
 	int leftLimit = std::max( tx, 17 + std::min( TextWidth( sub, 12, false ), subMax ) ) + 12;
-	int rx = winW - 16;
+	int rx = winW - 16 - 34 - 10;   // left of the full-screen button
 	const Json &sc = g_hub.Scores();
 	const Json *teams = sc.get( "teams" );
 	Json topPlayers;
@@ -833,6 +851,12 @@ static CoverTex &Cover( const LibGame &g )
 	return g_covers[ g.image ] = c;
 }
 
+static std::wstring g_addPath;              // game being added
+static int g_addStep = 0;                   // 0 closed, 1 pick name, 2 pick Steam entry
+static std::vector<std::string> g_addNames;
+static std::string g_addName;
+static int g_addAppId = 0;                  // from a Steam .url shortcut
+
 static void AddGameDialog()
 {
 	wchar_t file[ MAX_PATH ] = {};
@@ -843,7 +867,71 @@ static void AddGameDialog()
 	ofn.nMaxFile = MAX_PATH;
 	ofn.lpstrTitle = L"Add a game to Pad Hub";
 	ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR;
-	if ( GetOpenFileNameW( &ofn ) ) Library::Add( file );
+	if ( !GetOpenFileNameW( &ofn ) ) return;
+	g_addPath = file;
+	g_addNames = Library::NameOptions( file, &g_addAppId );
+	g_addStep = 1;
+}
+
+// Two steps after picking a file: choose the game's name, then its Steam entry (or none)
+static void DrawAddPicker( int winW, int winH )
+{
+	g_hits.clear();   // only the picker is clickable while it's open
+	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
+	const int w = std::min( 460, winW - 32 );
+	std::vector<std::pair<int, std::string>> steam;
+	bool done = g_addStep == 2 ? Library::SearchResults( steam ) : false;
+	int rows = g_addStep == 1 ? ( int )g_addNames.size() : ( int )steam.size() + 1;
+	int h = 110 + rows * 40 + 50;
+	int x = ( winW - w ) / 2, y = std::max( 16, ( winH - h ) / 2 );
+	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
+	int cy = y + 18;
+	if ( g_addStep == 1 )
+	{
+		UIText( "What's this game called?", x + 20, cy, 19, true, kText, 0, w - 40 );
+		UIText( "Pick a name from the game's folder, exe or file details.", x + 20, cy + 30, 13, false, kMuted, 0, w - 40 );
+		cy += 64;
+		for ( size_t i = 0; i < g_addNames.size(); ++i )
+		{
+			SDL_Rect r = { x + 20, cy, w - 40, 34 };
+			FillRound( r.x, r.y, r.w, r.h, 10, Hover( r ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
+			UIText( g_addNames[ i ], r.x + 14, r.y + 8, 15, true, kText, 0, r.w - 28 );
+			g_hits.push_back( { r, HIT_PICKNAME, "", ( int )i } );
+			cy += 40;
+		}
+	}
+	else
+	{
+		UIText( "Which Steam game is it?", x + 20, cy, 19, true, kText, 0, w - 40 );
+		std::string note = !done ? "Searching Steam for \"" + g_addName + "\"..." : steam.empty() ? "Steam has nothing called \"" + g_addName + "\"." : "Steam results for \"" + g_addName + "\". The name stays as you picked it.";
+		UIText( note, x + 20, cy + 30, 13, false, kMuted, 0, w - 40 );
+		cy += 64;
+		for ( size_t i = 0; i < steam.size(); ++i )
+		{
+			SDL_Rect r = { x + 20, cy, w - 40, 34 };
+			FillRound( r.x, r.y, r.w, r.h, 10, Hover( r ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
+			UIText( steam[ i ].second, r.x + 14, r.y + 8, 15, true, kText, 0, r.w - 110 );
+			UIText( "app " + std::to_string( steam[ i ].first ), r.x + r.w - 14, r.y + 10, 12, false, kMuted, 2 );
+			g_hits.push_back( { r, HIT_PICKSTEAM, "", ( int )i } );
+			cy += 40;
+		}
+		SDL_Rect none = { x + 20, cy, w - 40, 34 };
+		FillRound( none.x, none.y, none.w, none.h, 10, Hover( none ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
+		UIText( "None of these (no cover or details)", none.x + 14, none.y + 8, 15, false, kText, 0, none.w - 28 );
+		g_hits.push_back( { none, HIT_PICKSTEAM, "", -1 } );
+		cy += 40;
+	}
+	SDL_Rect cancel = { x + w - 110, y + h - 46, 90, 30 };
+	FillRound( cancel.x, cancel.y, cancel.w, cancel.h, 15, Hover( cancel ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Cancel", cancel.x + cancel.w / 2, cancel.y + 6, 14, true, kText, 1 );
+	g_hits.push_back( { cancel, HIT_PICKCANCEL, "", 0 } );
+	if ( g_addStep == 2 )
+	{
+		SDL_Rect back = { x + 20, y + h - 46, 80, 30 };
+		FillRound( back.x, back.y, back.w, back.h, 15, Hover( back ) ? kCardHi : Rgba( 44, 48, 60 ) );
+		UIText( "Back", back.x + back.w / 2, back.y + 6, 14, true, kText, 1 );
+		g_hits.push_back( { back, HIT_PICKBACK, "", 0 } );
+	}
 }
 
 static std::string Initials( const std::string &name )
@@ -963,6 +1051,7 @@ static void DrawHome( int winW, int winH, Uint32 now )
 	DrawLibrary( lib );
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
 	DrawHeader( winW );
+	if ( g_addStep ) DrawAddPicker( winW, winH );
 }
 
 // Card and header sizes for the interface size picked in Settings
@@ -1074,6 +1163,22 @@ static void OnMouseDown( int mx, int my )
 			return;
 		}
 		case HIT_GADD: AddGameDialog(); return;
+		case HIT_FULLSCREEN: ToggleFullscreen(); return;
+		case HIT_PICKNAME:
+			g_addName = g_addNames[ h.arg ];
+			if ( g_addAppId ) { Library::Add( g_addPath, g_addName, g_addAppId ); g_addStep = 0; }   // Steam shortcut: id known
+			else { Library::Search( g_addName ); g_addStep = 2; }
+			return;
+		case HIT_PICKSTEAM:
+		{
+			std::vector<std::pair<int, std::string>> steam;
+			Library::SearchResults( steam );
+			Library::Add( g_addPath, g_addName, h.arg >= 0 && h.arg < ( int )steam.size() ? steam[ h.arg ].first : 0 );
+			g_addStep = 0;
+			return;
+		}
+		case HIT_PICKBACK: g_addStep = 1; return;
+		case HIT_PICKCANCEL: g_addStep = 0; return;
 		case HIT_GLAUNCH: Library::Launch( h.arg ); return;
 		case HIT_GDEL: Library::Remove( h.arg ); return;
 		case HIT_TOGGLE:
@@ -1174,8 +1279,17 @@ static void PlaceFree( HWND h, const RECT &work )
 
 // Sizes and places the window for the anchor chosen on the Settings page.
 // Called when the anchor changes, when a pad comes or goes, and when the window is shown.
+static void ToggleFullscreen()
+{
+	g_fullscreen = !g_fullscreen;
+	SDL_SetWindowFullscreen( g_window, g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0 );
+	g_scroll = 0;
+	if ( !g_fullscreen ) ApplyAnchor();   // back to its corner/edge or maximised
+}
+
 static void ApplyAnchor( bool startup )
 {
+	if ( g_fullscreen ) return;   // full screen covers everything; re-anchored when it ends
 	HWND h = HubHwnd();
 	std::string key = g_hub.Setting( "anchor", "none" );
 	int a = kAnchorNone;
@@ -1572,6 +1686,9 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 				if ( g_editPerson >= 0 && g_editText.size() < 40 ) g_editText += e.text.text;
 				break;
 			case SDL_KEYDOWN:
+				if ( e.key.sym == 0x40000044 ) ToggleFullscreen();   // F11
+				else if ( e.key.sym == 27 && g_addStep ) g_addStep = 0;   // Esc closes the add-game picker
+				else if ( e.key.sym == 27 && g_fullscreen && g_editPerson < 0 ) ToggleFullscreen();   // Esc leaves full screen
 				if ( g_editPerson >= 0 )
 				{
 					if ( e.key.sym == 8 && !g_editText.empty() )   // backspace: one UTF-8 character

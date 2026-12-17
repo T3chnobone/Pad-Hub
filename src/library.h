@@ -21,7 +21,12 @@ namespace Library
 	void Load();
 	void Save();
 	std::vector<LibGame> &Games();
-	void Add( const std::wstring &path );   // works out a name, then looks it up on Steam in the background
+	// Adding a game: the user picks its name from NameOptions (folder, exe, file details), then
+	// picks its Steam entry from a search on that name (or none). Nothing is matched automatically.
+	std::vector<std::string> NameOptions( const std::wstring &path, int *steamAppId );
+	void Search( const std::string &name );                 // Steam store search, in the background
+	bool SearchResults( std::vector<std::pair<int, std::string>> &out );   // true once the search has finished
+	void Add( const std::wstring &path, const std::string &name, int appid );   // appid 0: no Steam details
 	void Remove( int i );
 	void Launch( int i );
 	bool Poll();                            // applies finished lookups; true if anything changed

@@ -54,7 +54,7 @@ enum
 
 	SDL_WINDOWEVENT_CLOSE = 14,
 
-	SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_RESIZABLE = 0x20, SDL_WINDOW_SHOWN = 0x4,
+	SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1001, SDL_WINDOW_RESIZABLE = 0x20, SDL_WINDOW_SHOWN = 0x4,
 	SDL_WINDOWPOS_CENTERED = 0x2FFF0000,
 	SDL_RENDERER_ACCELERATED = 2, SDL_RENDERER_PRESENTVSYNC = 4,
 	SDL_BLENDMODE_BLEND = 1,
@@ -87,6 +87,7 @@ enum
 	X( SDL_ShowWindow, void, ( SDL_Window * ), 1 ) \
 	X( SDL_HideWindow, void, ( SDL_Window * ), 1 ) \
 	X( SDL_RaiseWindow, void, ( SDL_Window * ), 1 ) \
+	X( SDL_SetWindowFullscreen, int, ( SDL_Window *, Uint32 ), 1 ) \
 	X( SDL_RestoreWindow, void, ( SDL_Window * ), 1 ) \
 	X( SDL_GetWindowFlags, Uint32, ( SDL_Window * ), 1 ) \
 	X( SDL_SetWindowMinimumSize, void, ( SDL_Window *, int, int ), 1 ) \
