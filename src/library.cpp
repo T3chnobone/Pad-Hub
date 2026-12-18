@@ -375,9 +375,14 @@ static void CoversFromOpenRetro( int gen, const std::string &term )
 		CoverNote( gen, "OpenRetro: couldn't search" );
 		return;
 	}
-	int added = 0, looked = 0;
+	// read every result first, then try the best matches: exact title, then titles
+	// starting with the name, then the rest (the site lists them alphabetically)
+	struct Hit { std::string href, title, platform; int rank; };
+	std::vector<Hit> hits;
+	auto squash = []( const std::string &n ) { std::string o; for ( char c : n ) if ( isalnum( ( unsigned char )c ) ) o += ( char )tolower( ( unsigned char )c ); return o; };
+	std::string want = squash( term );
 	size_t at = 0;
-	while ( at != std::string::npos && looked < 5 && added < 4 )
+	while ( at != std::string::npos && hits.size() < 200 )
 	{
 		size_t blk = page.find( "<div style='margin-bottom: 4px;'>", at );
 		if ( blk == std::string::npos ) break;
@@ -391,12 +396,20 @@ static void CoversFromOpenRetro( int gen, const std::string &term )
 		std::string platform = t != std::string::npos && ( next == std::string::npos || t < next ) ? StripHtml( Between( page, t, "#aaaaaa'>", "</span>" ) ) : "";
 		if ( next != std::string::npos && t != std::string::npos && t > next ) title.clear();
 		for ( size_t p; ( p = platform.find( "&nbsp;" ) ) != std::string::npos; ) platform.replace( p, 6, " " );
-		while ( !title.empty() && ( title.back() == ' ' || title.back() == '\n' ) ) title.pop_back();
-		while ( !title.empty() && ( title[ 0 ] == ' ' || title[ 0 ] == '\n' ) ) title.erase( 0, 1 );
-		if ( !title.empty() && !platform.empty() ) title += " (" + platform + ")";
+		while ( !title.empty() && isspace( ( unsigned char )title.back() ) ) title.pop_back();
+		while ( !title.empty() && isspace( ( unsigned char )title[ 0 ] ) ) title.erase( 0, 1 );
+		std::string sq = squash( title );
+		int rank = sq == want ? 0 : sq.compare( 0, want.size(), want ) == 0 ? 1 : 2;
+		hits.push_back( { href, title, platform, rank } );
+	}
+	std::stable_sort( hits.begin(), hits.end(), []( const Hit &x, const Hit &y ) { return x.rank < y.rank; } );
+	int added = 0, looked = 0;
+	for ( auto &h : hits )
+	{
+		if ( looked >= 6 || added >= 4 ) break;
 		++looked;
 		std::string game;
-		if ( !HttpGet( Wide( base + "/" + href + "/edit" ), game ) ) continue;
+		if ( !HttpGet( Wide( base + "/" + h.href + "/edit" ), game ) ) continue;
 		size_t g = game.find( ">front_sha1</td>" );
 		if ( g == std::string::npos ) continue;
 		std::string img = Between( game, g, "<div><a href=\"", "\"" );
@@ -404,7 +417,8 @@ static void CoversFromOpenRetro( int gen, const std::string &term )
 		for ( size_t p; ( p = img.find( "&amp;" ) ) != std::string::npos; ) img.replace( p, 5, "&" );
 		if ( img.compare( 0, 4, "http" ) ) img = base + ( img[ 0 ] == '/' ? "" : "/" ) + img;
 		img += img.find( '?' ) == std::string::npos ? "?s=512" : "&s=512";
-		if ( AddPick( gen, { "OpenRetro", title.empty() ? term : title, "", img, true }, img ) ) ++added;
+		std::string label = h.title.empty() ? term : h.title + ( h.platform.empty() ? "" : " (" + h.platform + ")" );
+		if ( AddPick( gen, { "OpenRetro", label, "", img, true }, img ) ) ++added;
 	}
 	if ( !added ) CoverNote( gen, "OpenRetro: no box art for \"" + term + "\"" );
 }
