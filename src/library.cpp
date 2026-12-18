@@ -276,9 +276,9 @@ static void CoversFromSteam( int gen, int appid, const std::string &term )
 	{
 		std::vector<std::pair<int, std::string>> hits;
 		SearchSteam( term, hits );
-		if ( hits.empty() ) { CoverNote( gen, "Steam: nothing called \"" + term + "\"" ); return; }
-		appid = hits[ 0 ].first;
-		label = hits[ 0 ].second;
+		auto squash = []( const std::string &n ) { std::string o; for ( char c : n ) if ( isalnum( ( unsigned char )c ) ) o += ( char )tolower( ( unsigned char )c ); return o; };
+		for ( auto &h : hits ) if ( squash( h.second ) == squash( term ) ) { appid = h.first; label = h.second; break; }
+		if ( !appid ) { CoverNote( gen, "Steam: no game called exactly \"" + term + "\" (use Scrape to pick its Steam entry)" ); return; }
 	}
 	char url[ 256 ];
 	int found = 0;
@@ -384,11 +384,16 @@ static void CoversFromOpenRetro( int gen, const std::string &term )
 		at = blk + 10;
 		std::string href = Between( page, at, "<a href=\"/", "\"" );
 		if ( at == std::string::npos ) break;
-		std::string title = StripHtml( Between( page, at, ">", "</a>" ) );
-		if ( at == std::string::npos ) break;
-		size_t sp = title.find( " <" );
-		if ( sp != std::string::npos ) title = title.substr( 0, sp );
-		while ( !title.empty() && title.back() == ' ' ) title.pop_back();
+		// the link wraps a picture; the title follows the block, then the platform in grey
+		size_t next = page.find( "<div style='margin-bottom: 4px;'>", at );
+		size_t t = at;
+		std::string title = StripHtml( Between( page, t, "</div>", " <span" ) );
+		std::string platform = t != std::string::npos && ( next == std::string::npos || t < next ) ? StripHtml( Between( page, t, "#aaaaaa'>", "</span>" ) ) : "";
+		if ( next != std::string::npos && t != std::string::npos && t > next ) title.clear();
+		for ( size_t p; ( p = platform.find( "&nbsp;" ) ) != std::string::npos; ) platform.replace( p, 6, " " );
+		while ( !title.empty() && ( title.back() == ' ' || title.back() == '\n' ) ) title.pop_back();
+		while ( !title.empty() && ( title[ 0 ] == ' ' || title[ 0 ] == '\n' ) ) title.erase( 0, 1 );
+		if ( !title.empty() && !platform.empty() ) title += " (" + platform + ")";
 		++looked;
 		std::string game;
 		if ( !HttpGet( Wide( base + "/" + href + "/edit" ), game ) ) continue;
