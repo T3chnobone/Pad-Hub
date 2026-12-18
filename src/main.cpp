@@ -6,7 +6,9 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #include <wincodec.h>
+#include <dwmapi.h>
 #include <math.h>
 #include <stdio.h>
 #include <string>
@@ -16,6 +18,7 @@
 #include "sdl_dyn.h"
 #include "hub.h"
 #include "log.h"
+#include "library.h"
 
 #pragma comment( lib, "windowscodecs.lib" )
 #pragma comment( lib, "ole32.lib" )
@@ -23,11 +26,14 @@
 #pragma comment( lib, "gdi32.lib" )
 #pragma comment( lib, "user32.lib" )
 #pragma comment( lib, "advapi32.lib" )
+#pragma comment( lib, "dwmapi.lib" )
+#pragma comment( lib, "comdlg32.lib" )
 
 static const wchar_t *kMsgClass = L"PadHubTrayWindow";
 static const UINT WM_TRAY = WM_APP + 1;
 static const UINT WM_SHOWHUB = WM_APP + 2;
-enum { IDM_OPEN = 100, IDM_STARTUP, IDM_KEEPLED, IDM_QUIT };
+static const UINT WM_QUITHUB = WM_APP + 3;   // sent by `pad-hub.exe --quit`
+enum { IDM_OPEN = 100, IDM_SETTINGS, IDM_STARTUP, IDM_KEEPLED, IDM_QUIT };
 
 static Hub g_hub;
 static SDL_Window *g_window = nullptr;
@@ -49,6 +55,25 @@ static std::wstring Widen( const std::string &s )
 	std::wstring w( n, 0 );
 	MultiByteToWideChar( CP_UTF8, 0, s.c_str(), ( int )s.size(), &w[ 0 ], n );
 	return w;
+}
+
+static std::string Narrow( const std::wstring &w )
+{
+	if ( w.empty() ) return "";
+	int n = WideCharToMultiByte( CP_UTF8, 0, w.c_str(), ( int )w.size(), nullptr, 0, nullptr, nullptr );
+	std::string s( n, 0 );
+	WideCharToMultiByte( CP_UTF8, 0, w.c_str(), ( int )w.size(), &s[ 0 ], n, nullptr, nullptr );
+	return s;
+}
+
+static std::string ClipboardText()
+{
+	std::string out;
+	if ( !OpenClipboard( nullptr ) ) return out;
+	if ( HANDLE h = GetClipboardData( CF_UNICODETEXT ) )
+		if ( const wchar_t *w = ( const wchar_t * )GlobalLock( h ) ) { out = Narrow( w ); GlobalUnlock( h ); }
+	CloseClipboard();
+	return out;
 }
 
 static std::wstring ExeDir()
@@ -132,6 +157,10 @@ static SDL_Texture *MakeTexture( const uint32_t *px, int w, int h )
 // ---------------------------------------------------------------------------
 // Text (GDI renders, SDL draws)
 // ---------------------------------------------------------------------------
+// Everything is laid out in 96-DPI units and drawn at g_drawScale (monitor DPI x anchor fit).
+// Text and pictures are rasterised at the final pixel size so they stay sharp.
+static float g_drawScale = 1.0f;
+
 struct TextTex { SDL_Texture *tex = nullptr; int w = 0, h = 0; Uint32 used = 0; };
 static std::unordered_map<std::string, TextTex> g_text;
 
@@ -191,25 +220,30 @@ static TextTex &Text( const std::string &s, int px, bool bold )
 	return g_text[ key ] = tt;
 }
 
+static int RasterPx( int px ) { return std::max( 1, ( int )lroundf( px * g_drawScale ) ); }
+
 // Draws text; returns its width. align: 0 left, 1 centre, 2 right (relative to x). maxW clips.
 static int UIText( const std::string &s, int x, int y, int px, bool bold, SDL_Color c, int align = 0, int maxW = 0 )
 {
 	if ( s.empty() ) return 0;
-	TextTex &t = Text( s, px, bold );
+	TextTex &t = Text( s, RasterPx( px ), bold );
 	if ( !t.tex ) return 0;
-	int w = t.w;
-	if ( maxW > 0 && w > maxW ) w = maxW;
+	float k = g_drawScale;
+	int srcW = t.w;
+	if ( maxW > 0 && srcW > ( int )( maxW * k ) ) srcW = std::max( 1, ( int )( maxW * k ) );
+	int w = ( int )ceilf( srcW / k );
 	if ( align == 1 ) x -= w / 2;
 	else if ( align == 2 ) x -= w;
 	SDL_SetTextureColorMod( t.tex, c.r, c.g, c.b );
 	SDL_SetTextureAlphaMod( t.tex, c.a );
-	SDL_Rect src = { 0, 0, w, t.h };
-	SDL_Rect dst = { x, y, w, t.h };
-	SDL_RenderCopy( g_ren, t.tex, &src, &dst );
+	// one texture pixel per screen pixel, on whole pixels, so nothing is resampled
+	SDL_Rect src = { 0, 0, srcW, t.h };
+	SDL_FRect dst = { roundf( x * k ) / k, roundf( y * k ) / k, srcW / k, t.h / k };
+	SDL_RenderCopyF( g_ren, t.tex, &src, &dst );
 	return w;
 }
 
-static int TextWidth( const std::string &s, int px, bool bold ) { return s.empty() ? 0 : Text( s, px, bold ).w; }
+static int TextWidth( const std::string &s, int px, bool bold ) { return s.empty() ? 0 : ( int )ceilf( Text( s, RasterPx( px ), bold ).w / g_drawScale ); }
 
 // ---------------------------------------------------------------------------
 // Shapes
@@ -276,32 +310,62 @@ static const SDL_Color kMuted = Rgba( 150, 156, 172 );
 static const SDL_Color kAccent = Rgba( 92, 200, 120 );
 static const SDL_Color kWarn = Rgba( 240, 120, 100 );
 
-static const int kCardW = 400;
-static const int kCardH = 590;
-static const int kImgW = 368;
-static const int kImgH = 276;
-static const int kHeaderH = 92;
+// Interface size (Settings > Interface): Minimal shows small pad cards only; Pads adds
+// player details and the Players page; Full adds the Games page (launcher).
+enum UiMode { UI_MINIMAL, UI_PADS, UI_FULL };
+static int g_uiMode = UI_PADS;
+// small cards: Minimal, and the pads strip in Full (the library gets the space)
+static bool CompactCards() { return g_uiMode != UI_PADS; }
+// card and header sizes for the current interface size (set by ApplyUiMode)
+static int kCardW = 260;
+static int kCardH = 328;
+static int kImgW = 236;
+static int kImgH = 177;
+static int kHeaderH = 64;
+static const int kGap = 16;      // between cards and round the edges
 
 enum PicKind { PIC_X360, PIC_PS4, PIC_PS5, PIC_XONE, PIC_COUNT };
 static SDL_Texture *g_pics[ PIC_COUNT ] = {};
 
+// Colour names for the light bar line on each card
 struct Swatch { const char *name; int r, g, b; };
 static const Swatch kSwatches[] = {
 	{ "Red", 255, 0, 0 }, { "Orange", 255, 100, 0 }, { "Yellow", 255, 210, 0 }, { "Green", 0, 255, 40 },
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_SWATCH, HIT_SLIDER, HIT_DEFAULT, HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_PSCROLL };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
-static int g_tab = 0;              // 0 controllers, 1 people
+static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
 static std::string g_editText;
 static std::vector<Hit> g_hits;
 static int g_scroll = 0;
 static int g_contentH = 0;
 static int g_mouseX = -1, g_mouseY = -1;
-static bool g_dragging = false;
-static Hit g_drag;
+
+// Window anchoring (Settings page). Anchored to the top or bottom the pads sit in
+// one row; to the left or right, in one column; in a corner, whichever fits bigger.
+enum Layout { LAYOUT_GRID, LAYOUT_ROW, LAYOUT_COLUMN };
+static int g_layout = LAYOUT_GRID;
+static float g_uiScale = 1.0f;       // the whole window is drawn smaller when a row/column would not fit
+static float g_picScale = 0;         // g_drawScale the pad pictures were last loaded at
+static int kMinW = 420;         // room for the title and the tabs (smaller in Minimal)
+static const float kMinScale = 0.6f; // below this text gets unreadable; scroll instead
+struct AnchorDef { const char *key, *label; int col, row; };
+static const AnchorDef kAnchors[ 9 ] = {
+	{ "top-left", "Top left", 0, 0 }, { "top", "Top", 1, 0 }, { "top-right", "Top right", 2, 0 },
+	{ "left", "Left", 0, 1 }, { "none", "Free", 1, 1 }, { "right", "Right", 2, 1 },
+	{ "bottom-left", "Bottom left", 0, 2 }, { "bottom", "Bottom", 1, 2 }, { "bottom-right", "Bottom right", 2, 2 },
+};
+static const int kAnchorNone = 4;
+static void ApplyAnchor( bool startup = false );
+static bool g_fullscreen = false;   // big-screen mode: borderless, covers the taskbar
+static void ToggleFullscreen();
+static float DpiScale();
+static void LoadPics( float scale );
+static bool StartupEnabled();
+static void SetStartup( bool on );
 
 static Pad *FindPad( const std::string &id )
 {
@@ -344,11 +408,42 @@ static void DrawXboxRing( int ix, int iy, float sx, float sy, int slot )
 	DrawRing( ix + 573 * sx, iy + 277 * sy, 50 * sx, 61 * sx, slot, Rgba( 70, 74, 80, 200 ) );
 }
 
+// The colour the light bar shows: the one a game asked the hub for, else SDL's
+// default for the pad's player number (SDL's PS4/PS5 table, at full brightness).
+static void ShownLed( const Pad &p, Uint8 out[ 3 ], bool *isDefault )
+{
+	*isDefault = !p.ledSet;
+	if ( p.ledSet ) { out[ 0 ] = p.led[ 0 ]; out[ 1 ] = p.led[ 1 ]; out[ 2 ] = p.led[ 2 ]; return; }
+	static const Uint8 def[ 7 ][ 3 ] = { { 0, 0, 255 }, { 255, 0, 0 }, { 0, 255, 0 }, { 255, 0, 255 }, { 255, 128, 0 }, { 0, 255, 255 }, { 255, 255, 255 } };
+	int i = p.playerIndex >= 0 ? p.playerIndex % 7 : 0;
+	out[ 0 ] = def[ i ][ 0 ]; out[ 1 ] = def[ i ][ 1 ]; out[ 2 ] = def[ i ][ 2 ];
+}
+
+static std::string LedName( const Uint8 c[ 3 ] )
+{
+	if ( c[ 0 ] < 12 && c[ 1 ] < 12 && c[ 2 ] < 12 ) return "Off";
+	// compare hue/brightness-normalised colours so dim and bright versions get the same name
+	float m = ( float )std::max( { c[ 0 ], c[ 1 ], c[ 2 ] } );
+	float r = c[ 0 ] / m, g = c[ 1 ] / m, b = c[ 2 ] / m;
+	const char *best = "Custom";
+	float bestD = 1e9f;
+	for ( const Swatch &s : kSwatches )
+	{
+		float sm = ( float )std::max( { s.r, s.g, s.b } );
+		float dr = r - s.r / sm, dg = g - s.g / sm, db = b - s.b / sm;
+		float d = dr * dr + dg * dg + db * db;
+		if ( d < bestD ) { bestD = d; best = s.name; }
+	}
+	return best;
+}
+
 static void DrawLightBar( const Pad &p, int ix, int iy, float sx, float sy )
 {
-	if ( !p.ledSet ) return;
-	SDL_Color c = Rgba( p.led[ 0 ], p.led[ 1 ], p.led[ 2 ] );
-	SDL_Color glow = Rgba( p.led[ 0 ], p.led[ 1 ], p.led[ 2 ], 90 );
+	Uint8 led[ 3 ];
+	bool dflt;
+	ShownLed( p, led, &dflt );
+	SDL_Color c = Rgba( led[ 0 ], led[ 1 ], led[ 2 ] );
+	SDL_Color glow = Rgba( led[ 0 ], led[ 1 ], led[ 2 ], 90 );
 	auto P = [ & ]( float x, float y ) { return SDL_FPoint{ ix + x * sx, iy + y * sy }; };
 	if ( p.type == PADTYPE_PS5 )
 	{
@@ -371,15 +466,45 @@ static void DrawLightBar( const Pad &p, int ix, int iy, float sx, float sy )
 	}
 }
 
+// One line under a card: the light bar colour, the 360 ring quadrant, or why there's no light
+static void DrawLightLine( const Pad &p, int lx, int ty, int w, int px )
+{
+	int chip = px + 3, off = chip + 8;
+	if ( p.hasLed || p.type == PADTYPE_PS4 || p.type == PADTYPE_PS5 )
+	{
+		Uint8 led[ 3 ];
+		bool dflt;
+		ShownLed( p, led, &dflt );
+		FillRound( lx, ty + 1, chip, chip, 4, Rgba( 90, 96, 112 ) );
+		FillRound( lx + 2, ty + 3, chip - 4, chip - 4, 3, Rgba( led[ 0 ], led[ 1 ], led[ 2 ] ) );
+		int lw = UIText( "Light bar: " + LedName( led ), lx + off, ty, px, true, kText, 0, w - off );
+		UIText( dflt ? "player default" : "set by game", lx + off + lw + 6, ty + 1, px - 1, false, kMuted, 0, w - off - 6 - lw );
+	}
+	else if ( p.type == PADTYPE_XBOX360 )
+	{
+		static const char *quad[ 4 ] = { "top left", "top right", "bottom left", "bottom right" };
+		int slot = p.xinputSlot;
+		DrawRing( ( float )( lx + chip / 2 ), ( float )( ty + chip / 2 + 1 ), chip * 0.3f, chip * 0.55f, slot, Rgba( 70, 74, 88 ) );
+		if ( slot >= 0 && slot < 4 )
+			UIText( "Ring: quadrant " + std::to_string( slot + 1 ) + " (" + quad[ slot ] + ")", lx + off, ty, px, true, kText, 0, w - off );
+		else
+			UIText( "Press a button to read its ring", lx + off, ty, px, false, kMuted, 0, w - off );
+	}
+	else if ( p.type == PADTYPE_XBOXONE )
+		UIText( "No player light; badge shows its slot", lx, ty, px - 1, false, kMuted, 0, w );
+	else
+		UIText( "No light the hub can show", lx, ty, px - 1, false, kMuted, 0, w );
+}
+
 static void DrawCard( Pad &p, int x, int y, Uint32 now )
 {
 	bool flash = p.lastPress && now - p.lastPress < 250;
 	bool menu = g_hub.IsMenuPad( p );
-	FillRound( x - 2, y - 2, kCardW + 4, kCardH + 4, 14, flash ? kAccent : ( menu ? Rgba( 230, 190, 70 ) : kBg ) );
-	FillRound( x, y, kCardW, kCardH, 12, kCard );
+	FillRound( x - 2, y - 2, kCardW + 4, kCardH + 4, 12, flash ? kAccent : ( menu ? Rgba( 230, 190, 70 ) : kBg ) );
+	FillRound( x, y, kCardW, kCardH, 10, kCard );
 
 	// picture
-	int ix = x + ( kCardW - kImgW ) / 2, iy = y + 12;
+	int ix = x + ( kCardW - kImgW ) / 2, iy = y + ( CompactCards() ? 8 : 10 );
 	SDL_Texture *pic = g_pics[ PicFor( p.type ) ];
 	if ( pic )
 	{
@@ -390,131 +515,102 @@ static void DrawCard( Pad &p, int x, int y, Uint32 now )
 		SDL_SetTextureAlphaMod( pic, 255 );
 	}
 	float sx = kImgW / 1152.0f, sy = kImgH / 864.0f;
-	if ( p.type == PADTYPE_XBOX360 ) DrawXboxRing( ix, iy, sx, sy, p.playerIndex );
+	if ( p.type == PADTYPE_XBOX360 ) DrawXboxRing( ix, iy, sx, sy, p.xinputSlot );
 	if ( p.type == PADTYPE_PS4 || p.type == PADTYPE_PS5 ) DrawLightBar( p, ix, iy, sx, sy );
 
 	// heading
+	int pad = CompactCards() ? 10 : 12, w = kCardW - 2 * pad;
 	int ty = iy + kImgH + 4;
 	const HubClient *who = nullptr;
 	const Json *lobby = g_hub.LobbyFor( p, &who );
 	std::string badge;
 	if ( lobby && lobby->has( "player" ) ) badge = "Player " + lobby->str( "player" );
-	else if ( ( p.type == PADTYPE_XBOX360 || p.type == PADTYPE_XBOXONE ) && p.playerIndex >= 0 && p.playerIndex < 4 )
-		badge = "XInput " + std::to_string( p.playerIndex + 1 );
+	else if ( p.xinputSlot >= 0 && p.xinputSlot < 4 )
+		badge = "XInput " + std::to_string( p.xinputSlot + 1 );
 	int badgeW = 0;
 	if ( !badge.empty() )
 	{
-		badgeW = TextWidth( badge, 15, true ) + 18;
-		FillRound( x + kCardW - 16 - badgeW, ty + 2, badgeW, 26, 13, lobby ? kAccent : Rgba( 70, 76, 92 ) );
-		UIText( badge, x + kCardW - 16 - badgeW / 2, ty + 5, 15, true, lobby ? Rgba( 10, 30, 14 ) : kText, 1 );
+		int bpx = CompactCards() ? 11 : 12;
+		badgeW = TextWidth( badge, bpx, true ) + 14;
+		FillRound( x + kCardW - pad - badgeW, ty + 1, badgeW, bpx + 8, ( bpx + 8 ) / 2, lobby ? kAccent : Rgba( 70, 76, 92 ) );
+		UIText( badge, x + kCardW - pad - badgeW / 2, ty + 4, bpx, true, lobby ? Rgba( 10, 30, 14 ) : kText, 1 );
 	}
-	UIText( Hub::TypeName( p.type ), x + 16, ty, 21, true, kText, 0, kCardW - 40 - badgeW );
-	ty += 32;
+	UIText( p.type == PADTYPE_XBOXONE ? "Xbox One / Series" : Hub::TypeName( p.type ), x + pad, ty, CompactCards() ? 13 : 16, true, kText, 0, w - badgeW - 6 );
+	if ( CompactCards() )
+	{
+		DrawLightLine( p, x + pad, ty + 22, w, 11 );
+		return;
+	}
+	ty += 24;
 	std::string sub = p.name;
 	if ( p.power >= 0 && p.power <= 4 ) sub += std::string( "  \xC2\xB7  " ) + ( p.power == 4 ? "wired" : std::string( "battery " ) + Hub::PowerName( p.power ) );
-	UIText( sub, x + 16, ty, 14, false, kMuted, 0, kCardW - 32 );
-	ty += 22;
+	UIText( sub, x + pad, ty, 12, false, kMuted, 0, w );
+	ty += 18;
 
 	// lobby / profile / team
 	std::string info;
 	if ( lobby )
 	{
 		std::string profile = lobby->str( "profile" ), team = lobby->str( "team" );
-		info = profile.empty() ? "In the lobby" : "Profile: " + profile;
+		info = profile.empty() ? "In the lobby" : profile;
 		int person = who ? g_hub.PersonFor( who->app, profile ) : -1;
 		if ( person >= 0 && g_hub.people[ person ].name != profile ) info += " (" + g_hub.people[ person ].name + ")";
 		if ( !team.empty() ) info += "  \xC2\xB7  Team " + team;
 		if ( who && !who->app.empty() ) info += "  \xC2\xB7  " + who->app;
 	}
 	else info = "Not in a game lobby";
-	UIText( info, x + 16, ty, 15, lobby != nullptr, lobby ? kText : kMuted, 0, kCardW - 32 );
-	ty += 22;
-	if ( menu ) UIText( "Controls the menus", x + 16, ty, 15, true, Rgba( 240, 200, 90 ) );
-	ty += 26;
+	UIText( info, x + pad, ty, 13, lobby != nullptr, lobby ? kText : kMuted, 0, w );
+	ty += 18;
+	if ( menu ) UIText( "Controls the menus", x + pad, ty, 12, true, Rgba( 240, 200, 90 ) );
+	ty += 20;
 
-	// controls
-	if ( p.hasLed )
-	{
-		UIText( "Light bar", x + 16, ty, 14, true, kMuted );
-		SDL_Rect def = { x + kCardW - 16 - 74, ty - 3, 74, 22 };
-		FillRound( def.x, def.y, def.w, def.h, 11, Hover( def ) ? kCardHi : Rgba( 44, 48, 60 ) );
-		UIText( "Default", def.x + def.w / 2, def.y + 2, 13, false, kText, 1 );
-		g_hits.push_back( { def, HIT_DEFAULT, p.id, 0 } );
-		ty += 24;
-		int sw = 30, gap = ( kCardW - 32 - sw * 9 ) / 8;
-		for ( int i = 0; i < 9; ++i )
-		{
-			SDL_Rect r = { x + 16 + i * ( sw + gap ), ty, sw, sw };
-			const Swatch &s = kSwatches[ i ];
-			bool sel = p.ledSet && p.led[ 0 ] == s.r && p.led[ 1 ] == s.g && p.led[ 2 ] == s.b;
-			if ( sel || Hover( r ) ) FillRound( r.x - 3, r.y - 3, r.w + 6, r.h + 6, 9, sel ? kText : Rgba( 110, 116, 130 ) );
-			FillRound( r.x, r.y, r.w, r.h, 7, Rgba( s.r, s.g, s.b ) );
-			g_hits.push_back( { r, HIT_SWATCH, p.id, i } );
-		}
-		ty += sw + 12;
-		static const char *names[ 3 ] = { "R", "G", "B" };
-		for ( int ch = 0; ch < 3; ++ch )
-		{
-			int v = p.ledSet ? p.led[ ch ] : 0;
-			SDL_Color chc = ch == 0 ? Rgba( 255, 80, 80 ) : ch == 1 ? Rgba( 80, 230, 100 ) : Rgba( 90, 140, 255 );
-			UIText( names[ ch ], x + 16, ty - 3, 14, true, chc );
-			SDL_Rect track = { x + 40, ty + 3, kCardW - 40 - 64, 8 };
-			FillRound( track.x, track.y, track.w, track.h, 4, Rgba( 50, 54, 66 ) );
-			FillRound( track.x, track.y, std::max( 8, track.w * v / 255 ), track.h, 4, chc );
-			int kx = track.x + track.w * v / 255;
-			FillArc( ( float )kx, ( float )( track.y + 4 ), 0, 8, 0, 360, kText, kText );
-			UIText( p.ledSet ? std::to_string( v ) : "-", x + kCardW - 16, ty - 3, 14, false, kMuted, 2 );
-			SDL_Rect hit = { track.x - 8, ty - 6, track.w + 16, 22 };
-			g_hits.push_back( { hit, HIT_SLIDER, p.id, ch } );
-			ty += 24;
-		}
-	}
-	else if ( p.type == PADTYPE_XBOX360 )
-	{
-		static const char *quad[ 4 ] = { "top left", "top right", "bottom left", "bottom right" };
-		if ( p.playerIndex >= 0 && p.playerIndex < 4 )
-		{
-			DrawRing( ( float )( x + kCardW - 48 ), ( float )( ty + 34 ), 20, 28, p.playerIndex, Rgba( 58, 62, 74 ) );
-			UIText( std::to_string( p.playerIndex + 1 ), x + kCardW - 48, ty + 21, 20, true, kText, 1 );
-			UIText( "Ring light: quadrant " + std::to_string( p.playerIndex + 1 ) + " (" + quad[ p.playerIndex ] + ")", x + 16, ty, 15, true, kText );
-			ty += 24;
-			UIText( "Windows lights this from the pad's XInput slot,", x + 16, ty, 14, false, kMuted );
-			UIText( "so the hub mirrors it here.", x + 16, ty + 20, 14, false, kMuted );
-		}
-		else
-			UIText( "Ring light: slot unknown (not using the Xbox driver?)", x + 16, ty, 14, false, kMuted );
-	}
-	else if ( p.type == PADTYPE_XBOXONE )
-	{
-		UIText( "The Xbox button light has no player number,", x + 16, ty, 14, false, kMuted );
-		UIText( "so the badge above shows its XInput slot.", x + 16, ty + 20, 14, false, kMuted );
-	}
-	else
-		UIText( "This pad has no light the hub can change.", x + 16, ty, 14, false, kMuted );
+	// light
+	DrawLightLine( p, x + pad, ty, w, 13 );
 
 	// rumble / identify
-	SDL_Rect rb = { x + 16, y + kCardH - 40, 110, 28 };
-	FillRound( rb.x, rb.y, rb.w, rb.h, 14, Hover( rb ) ? kCardHi : Rgba( 44, 48, 60 ) );
-	UIText( "Rumble", rb.x + rb.w / 2, rb.y + 4, 14, true, kText, 1 );
+	SDL_Rect rb = { x + pad, y + kCardH - 32, 72, 22 };
+	FillRound( rb.x, rb.y, rb.w, rb.h, 11, Hover( rb ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Rumble", rb.x + rb.w / 2, rb.y + 3, 12, true, kText, 1 );
 	g_hits.push_back( { rb, HIT_RUMBLE, p.id, 0 } );
-	UIText( "Press a button to find it", x + kCardW - 16, y + kCardH - 35, 13, false, kMuted, 2 );
+	UIText( "Press a button to find it", x + kCardW - pad, y + kCardH - 28, 11, false, kMuted, 2 );
 }
 
 static void DrawHeader( int winW )
 {
 	Fill( 0, 0, winW, kHeaderH, Rgba( 24, 27, 35 ) );
-	UIText( "Pad Hub", 24, 14, 28, true, kText );
-	static const char *tabs[ 2 ] = { "Controllers", "People" };
-	int tx = 24 + TextWidth( "Pad Hub", 28, true ) + 24;
-	for ( int t = 0; t < 2; ++t )
+	UIText( "Pad Hub", 16, 8, 22, true, kText );
+	// tabs shown depend on the interface size; ids: 0 controllers (Home in Full), 1 players, 2 settings
+	const char *names[ 3 ] = { g_uiMode == UI_FULL ? "Home" : "Controllers", "Players", "Settings" };
+	std::vector<int> tabs = { 0 };
+	if ( g_uiMode != UI_MINIMAL ) tabs.push_back( 1 );
+	tabs.push_back( 2 );
+	int tx = 16 + TextWidth( "Pad Hub", 22, true ) + 16;
+	for ( int t : tabs )
 	{
-		int w = TextWidth( tabs[ t ], 15, true ) + 28;
-		SDL_Rect r = { tx, 18, w, 30 };
-		FillRound( r.x, r.y, r.w, r.h, 15, g_tab == t ? Rgba( 60, 66, 84 ) : ( Hover( r ) ? Rgba( 40, 44, 56 ) : Rgba( 30, 33, 42 ) ) );
-		UIText( tabs[ t ], r.x + w / 2, r.y + 5, 15, true, g_tab == t ? kText : kMuted, 1 );
+		int w = TextWidth( names[ t ], 13, true ) + 22;
+		SDL_Rect r = { tx, 9, w, 26 };
+		FillRound( r.x, r.y, r.w, r.h, 13, g_tab == t ? Rgba( 60, 66, 84 ) : ( Hover( r ) ? Rgba( 40, 44, 56 ) : Rgba( 30, 33, 42 ) ) );
+		UIText( names[ t ], r.x + w / 2, r.y + 5, 13, true, g_tab == t ? kText : kMuted, 1 );
 		g_hits.push_back( { r, HIT_TAB, "", t } );
-		tx += w + 8;
+		tx += w + 6;
 	}
+	// full-screen button, top right: four corner brackets (pointing in once full screen)
+	{
+		SDL_Rect fb = { winW - 16 - 34, 9, 34, 26 };
+		FillRound( fb.x, fb.y, fb.w, fb.h, 8, Hover( fb ) ? Rgba( 60, 66, 84 ) : Rgba( 36, 40, 52 ) );
+		SDL_Color c = Hover( fb ) ? kText : Rgba( 200, 205, 218 );
+		int bx = fb.x + 9, by = fb.y + 6, bw = 16, bh = 14, t = 2, l = 5;
+		for ( int corner = 0; corner < 4; ++corner )
+		{
+			int sxn = ( corner & 1 ) ? -1 : 1, syn = ( corner & 2 ) ? -1 : 1;   // direction towards the centre
+			int px = ( corner & 1 ) ? bx + bw - t : bx, py = ( corner & 2 ) ? by + bh - t : by;   // corner square
+			if ( g_fullscreen ) { px += sxn * ( l - t ); py += syn * ( l - t ); sxn = -sxn; syn = -syn; }   // corner moved in, arms point out
+			Fill( sxn > 0 ? px : px - l + t, py, l, t, c );   // horizontal arm
+			Fill( px, syn > 0 ? py : py - l + t, t, l, c );   // vertical arm
+		}
+		g_hits.push_back( { fb, HIT_FULLSCREEN, "", 0 } );
+	}
+	if ( g_uiMode == UI_MINIMAL ) return;   // just the tabs
 	std::string sub;
 	SDL_Color subc = kMuted;
 	if ( !g_hub.listening ) { sub = g_hub.listenError; subc = kWarn; }
@@ -529,10 +625,12 @@ static void DrawHeader( int winW )
 			for ( size_t i = 0; i < apps.size(); ++i ) sub += ( i ? ", " : "" ) + apps[ i ];
 		}
 	}
-	UIText( sub, 26, 54, 15, false, subc, 0, winW / 2 );
+	int subMax = winW < 700 ? winW - 34 : winW / 2;   // a narrow (side-anchored) window has no scores beside it
+	UIText( sub, 17, 41, 12, false, subc, 0, subMax );
 
-	// right side: menu owner and team scores
-	int rx = winW - 24;
+	// right side: menu owner and team scores, left out when a narrow window has no room
+	int leftLimit = std::max( tx, 17 + std::min( TextWidth( sub, 12, false ), subMax ) ) + 12;
+	int rx = winW - 16 - 34 - 10;   // left of the full-screen button
 	const Json &sc = g_hub.Scores();
 	const Json *teams = sc.get( "teams" );
 	Json topPlayers;
@@ -551,25 +649,27 @@ static void DrawHeader( int winW )
 		{
 			const Json &t = teams->a[ i ];
 			std::string name = t.str( "name", "Team" ), score = t.str( "score", "0" );
-			int w = std::max( TextWidth( name, 13, false ), TextWidth( score, 24, true ) ) + 28;
+			int w = std::max( TextWidth( name, 11, false ), TextWidth( score, 20, true ) ) + 22;
+			if ( rx - w < leftLimit ) break;
 			rx -= w;
 			SDL_Color tc = kCardHi;
 			if ( const Json *col = t.get( "color" ) )
 				if ( col->isArr() && col->a.size() >= 3 ) tc = Rgba( ( int )col->a[ 0 ].n, ( int )col->a[ 1 ].n, ( int )col->a[ 2 ].n, 90 );
-			FillRound( rx, 14, w, 64, 10, tc );
-			UIText( name, rx + w / 2, 20, 13, false, kMuted, 1 );
-			UIText( score, rx + w / 2, 38, 24, true, kText, 1 );
-			rx -= 10;
+			FillRound( rx, 8, w, 48, 8, tc );
+			UIText( name, rx + w / 2, 11, 11, false, kMuted, 1 );
+			UIText( score, rx + w / 2, 26, 20, true, kText, 1 );
+			rx -= 8;
 		}
 	}
 	std::string menu = g_hub.MenuLabel();
 	if ( !menu.empty() )
 	{
 		std::string label = "Menu: " + menu;
-		int w = TextWidth( label, 15, true ) + 28;
+		int w = TextWidth( label, 13, true ) + 22;
+		if ( rx - w < leftLimit ) return;
 		rx -= w;
-		FillRound( rx, 30, w, 32, 16, Rgba( 70, 60, 24 ) );
-		UIText( label, rx + w / 2, 36, 15, true, Rgba( 245, 205, 95 ), 1 );
+		FillRound( rx, 19, w, 26, 13, Rgba( 70, 60, 24 ) );
+		UIText( label, rx + w / 2, 24, 13, true, Rgba( 245, 205, 95 ), 1 );
 	}
 }
 
@@ -581,10 +681,17 @@ static std::vector<std::string> PeopleApps()
 	for ( auto &p : g_hub.people )
 		for ( auto &kv : p.profiles )
 			if ( std::find( apps.begin(), apps.end(), kv.first ) == apps.end() ) apps.push_back( kv.first );
-	std::sort( apps.begin(), apps.end() );
+	std::sort( apps.begin(), apps.end(), []( const std::string &a, const std::string &b ) { return _stricmp( a.c_str(), b.c_str() ) < 0; } );
 	return apps;
 }
 
+static SDL_Rect Intersect( const SDL_Rect &a, const SDL_Rect &b )
+{
+	int x0 = std::max( a.x, b.x ), y0 = std::max( a.y, b.y ), x1 = std::min( a.x + a.w, b.x + b.w ), y1 = std::min( a.y + a.h, b.y + b.h );
+	return { x0, y0, std::max( 0, x1 - x0 ), std::max( 0, y1 - y0 ) };
+}
+
+static int g_peopleScrollX = 0, g_peopleScrollMax = 0, g_peopleGamesX = 1 << 30;   // Players tab: the games row
 static void DrawPeople( int winW, int winH )
 {
 	int viewH = winH - kHeaderH;
@@ -594,11 +701,11 @@ static void DrawPeople( int winW, int winH )
 	const int nameW = 230, appW = 250, rowH = 48, delW = 84;
 	int y = kHeaderH + 24 - g_scroll;
 	int x = 32;
-	UIText( "Link the profile each person uses in each game, so games with different names still know who's playing.", x, y, 15, false, kMuted, 0, winW - 64 );
+	UIText( "Link the profile each player uses in each game, so games with different names still know who's playing.", x, y, 15, false, kMuted, 0, winW - 64 );
 	y += 34;
 	SDL_Rect add = { x, y, 130, 32 };
 	FillRound( add.x, add.y, add.w, add.h, 16, Hover( add ) ? Rgba( 70, 170, 100 ) : kAccent );
-	UIText( "+ Add person", add.x + add.w / 2, add.y + 6, 15, true, Rgba( 10, 30, 14 ), 1 );
+	UIText( "+ Add player", add.x + add.w / 2, add.y + 6, 15, true, Rgba( 10, 30, 14 ), 1 );
 	g_hits.push_back( { add, HIT_PADD, "", 0 } );
 	y += 52;
 
@@ -607,10 +714,37 @@ static void DrawPeople( int winW, int winH )
 		UIText( "No game has shared its profiles yet. Start GoldenEye or Micro Machines once while the hub is open.", x, y, 15, false, kMuted );
 		y += 30;
 	}
-	// column headings
-	UIText( "Person", x + 4, y, 14, true, kMuted );
-	for ( size_t j = 0; j < apps.size(); ++j ) UIText( apps[ j ], x + nameW + 16 + ( int )j * ( appW + 12 ) + 4, y, 14, true, kMuted, 0, appW - 8 );
-	y += 26;
+	// Player names and Remove stay put; the games sit in one row that scrolls sideways
+	// (mouse wheel over the games, or the arrows at the ends of the headings).
+	int gx = x + nameW + 12 + delW + 20, gw = std::max( appW, winW - 32 - gx - 40 );
+	int totalW = ( int )apps.size() * ( appW + 12 ) - 12;
+	g_peopleScrollMax = std::max( 0, totalW - gw );
+	g_peopleScrollX = std::clamp( g_peopleScrollX, 0, g_peopleScrollMax );
+	g_peopleGamesX = gx;
+	auto clipped = [ & ]( const SDL_Rect &r ) { return r.x >= gx - 1 && r.x + r.w <= gx + gw + 1; };
+	UIText( "Player", x + 4, y, 14, true, kMuted );
+	if ( g_peopleScrollMax > 0 )
+	{
+		SDL_Rect l = { gx - 34, y - 4, 28, 26 }, r = { gx + gw + 6, y - 4, 28, 26 };
+		bool canL = g_peopleScrollX > 0, canR = g_peopleScrollX < g_peopleScrollMax;
+		FillRound( l.x, l.y, l.w, l.h, 13, canL ? ( Hover( l ) ? kCardHi : Rgba( 44, 48, 60 ) ) : kCard );
+		FillRound( r.x, r.y, r.w, r.h, 13, canR ? ( Hover( r ) ? kCardHi : Rgba( 44, 48, 60 ) ) : kCard );
+		UIText( "<", l.x + 14, l.y + 3, 16, true, canL ? kText : kMuted, 1 );
+		UIText( ">", r.x + 14, r.y + 3, 16, true, canR ? kText : kMuted, 1 );
+		g_hits.push_back( { l, HIT_PSCROLL, "", -1 } );
+		g_hits.push_back( { r, HIT_PSCROLL, "", 1 } );
+		// where the row is scrolled to
+		int barY = y + 20, thumbW = std::max( 30, gw * gw / std::max( 1, totalW ) );
+		Fill( gx, barY, gw, 3, Rgba( 40, 44, 56 ) );
+		Fill( gx + ( gw - thumbW ) * g_peopleScrollX / std::max( 1, g_peopleScrollMax ), barY, thumbW, 3, kMuted );
+	}
+	SDL_Rect clipRow = { gx, std::max( kHeaderH, y - 4 ), gw, viewH };
+	SDL_Rect both;
+	both = Intersect( clip, clipRow );
+	SDL_RenderSetClipRect( g_ren, &both );
+	for ( size_t j = 0; j < apps.size(); ++j ) UIText( apps[ j ], gx + ( int )j * ( appW + 12 ) - g_peopleScrollX + 4, y, 14, true, kMuted, 0, appW - 8 );
+	SDL_RenderSetClipRect( g_ren, &clip );
+	y += 30;
 
 	for ( size_t i = 0; i < g_hub.people.size(); ++i )
 	{
@@ -626,10 +760,18 @@ static void DrawPeople( int winW, int winH )
 		}
 		else UIText( p.name, nr.x + 12, nr.y + 8, 16, true, kText, 0, nameW - 24 );
 		g_hits.push_back( { nr, HIT_PNAME, "", ( int )i } );
+		SDL_Rect del = { x + nameW + 12, y + 5, delW, rowH - 20 };
+		FillRound( del.x, del.y, del.w, del.h, 14, Hover( del ) ? Rgba( 120, 50, 50 ) : Rgba( 44, 48, 60 ) );
+		UIText( "Remove", del.x + del.w / 2, del.y + 5, 13, false, kText, 1 );
+		g_hits.push_back( { del, HIT_PDEL, "", ( int )i } );
 
+		SDL_Rect rowClip = { gx, kHeaderH, gw, viewH };
+		both = Intersect( clip, rowClip );
+		SDL_RenderSetClipRect( g_ren, &both );
 		for ( size_t j = 0; j < apps.size(); ++j )
 		{
-			int cx = x + nameW + 16 + ( int )j * ( appW + 12 );
+			int cx = gx + ( int )j * ( appW + 12 ) - g_peopleScrollX;
+			if ( cx + appW < gx || cx > gx + gw ) continue;
 			FillRound( cx, y, appW, rowH - 10, 8, kCard );
 			auto it = p.profiles.find( apps[ j ] );
 			bool linked = it != p.profiles.end();
@@ -637,21 +779,1000 @@ static void DrawPeople( int winW, int winH )
 			SDL_Rect l = { cx, y, 32, rowH - 10 }, r = { cx + appW - 32, y, 32, rowH - 10 };
 			UIText( "<", l.x + 16, l.y + 7, 18, true, Hover( l ) ? kText : kMuted, 1 );
 			UIText( ">", r.x + 16, r.y + 7, 18, true, Hover( r ) ? kText : kMuted, 1 );
-			g_hits.push_back( { l, HIT_PLINK, apps[ j ], ( int )i, -1 } );
-			g_hits.push_back( { r, HIT_PLINK, apps[ j ], ( int )i, 1 } );
+			if ( clipped( l ) ) g_hits.push_back( { l, HIT_PLINK, apps[ j ], ( int )i, -1 } );
+			if ( clipped( r ) ) g_hits.push_back( { r, HIT_PLINK, apps[ j ], ( int )i, 1 } );
 		}
-		SDL_Rect del = { x + nameW + 16 + ( int )apps.size() * ( appW + 12 ), y + 5, delW, rowH - 20 };
-		FillRound( del.x, del.y, del.w, del.h, 14, Hover( del ) ? Rgba( 120, 50, 50 ) : Rgba( 44, 48, 60 ) );
-		UIText( "Remove", del.x + del.w / 2, del.y + 5, 13, false, kText, 1 );
-		g_hits.push_back( { del, HIT_PDEL, "", ( int )i } );
+		SDL_RenderSetClipRect( g_ren, &clip );
 		y += rowH;
 	}
 	if ( g_hub.people.empty() )
-		UIText( "Nobody yet. Add a person, then use < > to pick their profile in each game.", x, y + 6, 15, false, kMuted );
+		UIText( "Nobody yet. Add a player, then use < > to pick their profile in each game.", x, y + 6, 15, false, kMuted );
 	g_contentH = y + g_scroll - kHeaderH + 40;
 	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
 	SDL_RenderSetClipRect( g_ren, nullptr );
+}
+
+static void DrawToggle( int x, int y, int w, bool on, const std::string &label, int which )
+{
+	SDL_Rect r = { x, y, w, 30 };
+	SDL_Rect sw = { x, y + 4, 42, 22 };
+	FillRound( sw.x, sw.y, sw.w, sw.h, 11, on ? kAccent : ( Hover( r ) ? Rgba( 74, 80, 96 ) : Rgba( 58, 62, 76 ) ) );
+	FillArc( ( float )( sw.x + ( on ? sw.w - 11 : 11 ) ), ( float )( sw.y + 11 ), 0, 8, 0, 360, kText, kText );
+	UIText( label, x + 54, y + 5, 15, true, kText, 0, w - 54 );
+	g_hits.push_back( { r, HIT_TOGGLE, "", which } );
+}
+
+static std::string g_sgdbNote;
+static void DrawSettings( int winW, int winH )
+{
+	int viewH = winH - kHeaderH;
+	SDL_Rect clip = { 0, kHeaderH, winW, viewH };
+	SDL_RenderSetClipRect( g_ren, &clip );
+	int x = 32, y = kHeaderH + 24 - g_scroll, w = winW - 64;
+
+	UIText( "Interface", x, y, 19, true, kText );
+	y += 32;
+	{
+		static const char *modes[ 3 ] = { "Minimal", "Pads", "Full" };
+		static const char *what[ 3 ] = { "Small pad cards, nothing else", "Pad details and the Players page", "Full screen: pads along the anchored edge, game library in the rest" };
+		for ( int i = 0; i < 3; ++i )
+		{
+			SDL_Rect r = { x + i * 120, y, 112, 34 };
+			bool sel = g_uiMode == i;
+			FillRound( r.x, r.y, r.w, r.h, 10, sel ? Rgba( 44, 86, 58 ) : ( Hover( r ) ? kCardHi : kCard ) );
+			UIText( modes[ i ], r.x + r.w / 2, r.y + 8, 15, sel, sel ? kText : kMuted, 1 );
+			g_hits.push_back( { r, HIT_UIMODE, "", i } );
+		}
+		UIText( what[ g_uiMode ], x, y + 44, 15, false, kMuted, 0, w );
+	}
+	y += 80;
+
+	UIText( "Window position", x, y, 19, true, kText );
+	y += 32;
+	UIText( "Pin the window to a corner or edge of the screen.", x, y, 15, false, kMuted, 0, w );
+	UIText( "At the top or bottom the pads sit in one row; at a side,", x, y + 20, 15, false, kMuted, 0, w );
+	UIText( "one column. A corner uses whichever fits bigger.", x, y + 40, 15, false, kMuted, 0, w );
+	y += 72;
+	std::string cur = g_hub.Setting( "anchor", "none" );
+	int curIdx = kAnchorNone;
+	for ( int i = 0; i < 9; ++i ) if ( cur == kAnchors[ i ].key ) curIdx = i;
+	const int cellW = 112, cellH = 72, gap = 8;
+	for ( int i = 0; i < 9; ++i )
+	{
+		const AnchorDef &d = kAnchors[ i ];
+		SDL_Rect r = { x + d.col * ( cellW + gap ), y + d.row * ( cellH + gap ), cellW, cellH };
+		bool sel = i == curIdx;
+		FillRound( r.x, r.y, r.w, r.h, 10, sel ? Rgba( 44, 86, 58 ) : ( Hover( r ) ? kCardHi : kCard ) );
+		// a little screen with the window's spot on it
+		int sx = r.x + ( cellW - 46 ) / 2, sy = r.y + 9;
+		FillRound( sx, sy, 46, 30, 4, Rgba( 84, 90, 108 ) );
+		Fill( sx + 2, sy + 2, 42, 26, kBg );
+		int bw = d.col == 1 && d.row != 1 ? 28 : d.row == 1 && d.col != 1 ? 10 : 16;
+		int bh = d.col == 1 && d.row != 1 ? 8 : d.row == 1 && d.col != 1 ? 18 : 10;
+		int bx = d.col == 0 ? sx + 3 : d.col == 2 ? sx + 43 - bw : sx + ( 46 - bw ) / 2;
+		int by = d.row == 0 ? sy + 3 : d.row == 2 ? sy + 27 - bh : sy + ( 30 - bh ) / 2;
+		Fill( bx, by, bw, bh, sel ? kAccent : kMuted );
+		UIText( d.label, r.x + cellW / 2, r.y + 45, 14, sel, sel ? kText : kMuted, 1, cellW - 8 );
+		g_hits.push_back( { r, HIT_ANCHOR, "", i } );
+	}
+	y += 3 * ( cellH + gap ) + 24;
+
+	UIText( "Controllers", x, y, 19, true, kText );
+	y += 36;
+	DrawToggle( x, y, w, g_hub.Setting( "pads_off_on_exit", "1" ) == "1", "Turn all pads off when Pad Hub quits", 0 );
+	y += 34;
+	UIText( "Wireless Xbox pads power off, and PS4 / PS5 pads on", x + 54, y, 14, false, kMuted, 0, w - 54 );
+	UIText( "Bluetooth are disconnected, which switches them off.", x + 54, y + 19, 14, false, kMuted, 0, w - 54 );
+	UIText( "Wired pads can't power off; their light bars go dark.", x + 54, y + 38, 14, false, kMuted, 0, w - 54 );
+	y += 68;
+	DrawToggle( x, y, w, g_hub.Setting( "keep_led", "1" ) == "1", "Keep light bar colours if a game resets them", 1 );
+	y += 42;
+	DrawToggle( x, y, w, StartupEnabled(), "Start with Windows", 2 );
+	y += 42;
+
+	y += 10;
+	UIText( "Cover art", x, y, 19, true, kText );
+	y += 32;
+	UIText( "\"Change cover art\" on a game shows covers from Steam, OpenRetro and SteamGridDB.", x, y, 15, false, kMuted, 0, w );
+	UIText( "SteamGridDB needs your own free API key: sign in there, copy the key, then paste it here.", x, y + 20, 15, false, kMuted, 0, w );
+	y += 52;
+	{
+		std::string key = g_hub.Setting( "steamgriddb_key" );
+		std::string state = key.empty() ? "SteamGridDB key: not set" : "SteamGridDB key: set (ends in " + key.substr( key.size() - std::min<size_t>( 4, key.size() ) ) + ")";
+		UIText( state, x, y + 6, 15, true, key.empty() ? kMuted : kText, 0, 300 );
+		int bx = x + 300;
+		const char *labels[ 3 ] = { "Paste key", "Remove", "Get a key" };
+		for ( int i = 0; i < 3; ++i )
+		{
+			if ( i == 1 && key.empty() ) continue;
+			SDL_Rect r = { bx, y, i == 2 ? 110 : 100, 30 };
+			FillRound( r.x, r.y, r.w, r.h, 15, i == 0 ? ( Hover( r ) ? Rgba( 70, 170, 100 ) : kAccent ) : ( Hover( r ) ? kCardHi : Rgba( 44, 48, 60 ) ) );
+			UIText( labels[ i ], r.x + r.w / 2, r.y + 6, 14, true, i == 0 ? Rgba( 10, 30, 14 ) : kText, 1 );
+			g_hits.push_back( { r, HIT_SGDB, "", i } );
+			bx += r.w + 8;
+		}
+		y += 38;
+		if ( !g_sgdbNote.empty() ) { UIText( g_sgdbNote, x, y, 13, false, kMuted, 0, w ); y += 22; }
+		UIText( "The key is kept in pad-hub.ini next to Pad Hub, on this PC only.", x, y, 13, false, kMuted, 0, w );
+		y += 30;
+	}
+
+	g_contentH = y + g_scroll - kHeaderH + 16;
+	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
+	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
+	SDL_RenderSetClipRect( g_ren, nullptr );
+}
+
+// ---------------------------------------------------------------------------
+// Home page in the Full interface: the window fills the screen, the pads sit in a
+// strip along the anchored edge, and the rest is the game library.
+// ---------------------------------------------------------------------------
+static int g_stripSide = 0;     // 0 top, 1 bottom, 2 left, 3 right
+static int g_stripAlign = 1;    // along the strip: 0 start, 1 centre, 2 end
+static bool g_wasFull = false;
+static const int kTileW = 150, kTileImgH = 225, kTileH = 225 + 46, kTileGap = 18;
+struct CoverTex { SDL_Texture *tex = nullptr; int w = 0, h = 0; };
+static std::unordered_map<std::string, CoverTex> g_covers;
+static float g_coverScale = 0;
+
+static CoverTex &Cover( const LibGame &g )
+{
+	if ( g_coverScale != g_drawScale )
+	{
+		for ( auto &kv : g_covers ) if ( kv.second.tex ) SDL_DestroyTexture( kv.second.tex );
+		g_covers.clear();
+		g_coverScale = g_drawScale;
+	}
+	auto it = g_covers.find( g.image );
+	if ( it != g_covers.end() ) return it->second;
+	CoverTex c;
+	// portrait covers fill the tile; landscape store headers fit its width
+	int w = kTileW, h = g.cover ? kTileImgH : kTileW * 215 / 460;
+	Image img;
+	if ( LoadImageFile( Widen( g.image ), ( int )lroundf( w * g_drawScale ), ( int )lroundf( h * g_drawScale ), img ) )
+	{
+		c.tex = MakeTexture( img.px.data(), img.w, img.h );
+		c.w = w; c.h = h;
+	}
+	return g_covers[ g.image ] = c;
+}
+
+// ---------------------------------------------------------------------------
+// Adding / scraping a game: pick a name (or type one), then a Steam entry (or search
+// for something else, or none). In full screen everything here works with a pad, and
+// typing uses an on-screen keyboard.
+// ---------------------------------------------------------------------------
+static std::wstring g_addPath;              // game being added or scraped
+static int g_addStep = 0;                   // 0 closed, 1 pick name, 2 pick Steam entry, 3 typing
+static int g_addEdit = -1;                  // library index being scraped again, -1 for a new game
+static std::vector<std::string> g_addNames;
+static std::string g_addName;               // the name picked
+static std::string g_searchTerm;            // what Steam was searched for (the name, or typed)
+static int g_addAppId = 0;                  // from a Steam .url shortcut (new games only)
+static int g_typeFor = 0;                   // typing: 0 the name, 1 a Steam search
+static std::string g_typeText;
+static bool g_typeShift = true;
+static int g_menuGame = -1;                 // game options menu open for this library index
+static int g_coverGame = -1;                // cover art picker open for this library index
+static std::string g_coverTerm;             // what the cover sources were searched for
+static bool g_padNav = false;               // last input came from a pad: show the focus ring
+struct FocusKey { int kind = -1, arg = 0, arg2 = 0; };
+static FocusKey g_focus;
+
+static void CloseAdd() { g_addStep = 0; SDL_StopTextInput(); }
+
+static void FinishAdd( int appid )
+{
+	if ( g_addEdit >= 0 ) Library::Update( g_addEdit, g_addName, appid );
+	else Library::Add( g_addPath, g_addName, appid );
+	CloseAdd();
+}
+
+static void SearchSteamFor( const std::string &term )
+{
+	g_searchTerm = term;
+	Library::Search( term );
+	g_addStep = 2;
+}
+
+static void StartTyping( int forWhat, const std::string &init )
+{
+	g_typeFor = forWhat;
+	g_typeText = init;
+	g_typeShift = init.empty();
+	g_addStep = 3;
+	SDL_StartTextInput();
+}
+
+static void FinishTyping()
+{
+	std::string t = g_typeText;
+	while ( !t.empty() && t.back() == ' ' ) t.pop_back();
+	while ( !t.empty() && t.front() == ' ' ) t.erase( 0, 1 );
+	if ( t.empty() ) return;
+	SDL_StopTextInput();
+	if ( g_typeFor == 2 )   // cover art search
+	{
+		g_addStep = 0;
+		g_coverTerm = t;
+		Library::FindCovers( g_coverGame, t );
+		return;
+	}
+	if ( g_typeFor == 0 )
+	{
+		g_addName = t;
+		if ( g_addAppId ) FinishAdd( g_addAppId );
+		else SearchSteamFor( t );
+	}
+	else SearchSteamFor( t );
+}
+
+static void TypeBack()   // leave typing without using it
+{
+	SDL_StopTextInput();
+	g_addStep = g_typeFor == 2 ? 0 : g_typeFor == 0 ? 1 : 2;
+}
+
+static void TypeChar( const std::string &c )
+{
+	if ( g_typeText.size() >= 60 ) return;
+	g_typeText += c;
+}
+
+static void TypeBackspace()
+{
+	if ( g_typeText.empty() ) return;
+	do g_typeText.pop_back(); while ( !g_typeText.empty() && ( g_typeText.back() & 0xC0 ) == 0x80 );
+}
+
+static void AddGameDialog()
+{
+	wchar_t file[ MAX_PATH ] = {};
+	OPENFILENAMEW ofn = {};
+	ofn.lStructSize = sizeof( ofn );
+	ofn.lpstrFilter = L"Games and shortcuts (*.exe, *.lnk, *.url)\0*.exe;*.lnk;*.url\0All files\0*.*\0";
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = MAX_PATH;
+	ofn.lpstrTitle = L"Add a game to Pad Hub";
+	ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR;
+	if ( !GetOpenFileNameW( &ofn ) ) return;
+	g_addEdit = -1;
+	g_addPath = file;
+	g_addNames = Library::NameOptions( file, &g_addAppId );
+	g_addStep = 1;
+}
+
+// "Scrape" from the game options menu: pick the name and Steam entry again
+static void StartScrape( int i )
+{
+	auto &games = Library::Games();
+	if ( i < 0 || i >= ( int )games.size() ) return;
+	int urlId = 0;
+	g_addEdit = i;
+	g_addPath = Widen( games[ i ].path );
+	g_addNames = Library::NameOptions( g_addPath, &urlId );
+	g_addAppId = 0;   // let the user re-pick the Steam entry
+	auto same = [ & ]( const std::string &n ) { return _stricmp( n.c_str(), games[ i ].name.c_str() ) == 0; };
+	if ( std::none_of( g_addNames.begin(), g_addNames.end(), same ) ) g_addNames.insert( g_addNames.begin(), games[ i ].name );
+	g_addStep = 1;
+}
+
+static void PanelButton( const SDL_Rect &r, const std::string &label, HitKind kind, int arg, bool bold = true, int arg2 = 0 )
+{
+	FillRound( r.x, r.y, r.w, r.h, 10, Hover( r ) ? Rgba( 60, 66, 84 ) : Rgba( 40, 44, 56 ) );
+	UIText( label, r.x + 14, r.y + ( r.h - 18 ) / 2, 15, bold, kText, 0, r.w - 28 );
+	g_hits.push_back( { r, kind, "", arg, arg2 } );
+}
+
+// On-screen keyboard rows; the last row is Shift, Space, Delete, Done
+static const char *kKeyRows[ 4 ] = { "1234567890", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM-.:" };
+enum { KEY_CHAR, KEY_SPACE, KEY_DEL, KEY_SHIFT, KEY_DONE };
+
+static void DrawKeyboard( int x, int y )
+{
+	const int kw = 40, kh = 38, gap = 6;
+	for ( int r = 0; r < 4; ++r )
+		for ( int c = 0; kKeyRows[ r ][ c ]; ++c )
+		{
+			char ch = kKeyRows[ r ][ c ];
+			if ( !g_typeShift && ch >= 'A' && ch <= 'Z' ) ch = ( char )( ch - 'A' + 'a' );
+			SDL_Rect k = { x + c * ( kw + gap ), y + r * ( kh + gap ), kw, kh };
+			FillRound( k.x, k.y, k.w, k.h, 8, Hover( k ) ? Rgba( 70, 78, 98 ) : Rgba( 48, 53, 68 ) );
+			UIText( std::string( 1, ch ), k.x + kw / 2, k.y + 9, 16, true, kText, 1 );
+			g_hits.push_back( { k, HIT_KEY, "", ( unsigned char )ch, KEY_CHAR } );
+		}
+	int ry = y + 4 * ( kh + gap );
+	struct { const char *label; int w, kind; } last[] = { { "Shift", 2, KEY_SHIFT }, { "Space", 4, KEY_SPACE }, { "Delete", 2, KEY_DEL }, { "Done", 2, KEY_DONE } };
+	int kx = x;
+	for ( auto &l : last )
+	{
+		SDL_Rect k = { kx, ry, l.w * kw + ( l.w - 1 ) * gap, kh };
+		bool on = l.kind == KEY_SHIFT && g_typeShift;
+		SDL_Color bg = l.kind == KEY_DONE ? kAccent : on ? Rgba( 90, 100, 130 ) : Hover( k ) ? Rgba( 70, 78, 98 ) : Rgba( 48, 53, 68 );
+		FillRound( k.x, k.y, k.w, k.h, 8, bg );
+		UIText( l.label, k.x + k.w / 2, k.y + 10, 14, true, l.kind == KEY_DONE ? Rgba( 10, 30, 14 ) : kText, 1 );
+		g_hits.push_back( { k, HIT_KEY, "", 0, l.kind } );
+		kx += k.w + gap;
+	}
+}
+
+static void PressKey( int ch, int kind )
+{
+	switch ( kind )
+	{
+	case KEY_CHAR: TypeChar( std::string( 1, ( char )ch ) ); if ( g_typeShift && isalpha( ch ) ) g_typeShift = false; break;
+	case KEY_SPACE: TypeChar( " " ); g_typeShift = true; break;
+	case KEY_DEL: TypeBackspace(); break;
+	case KEY_SHIFT: g_typeShift = !g_typeShift; break;
+	case KEY_DONE: FinishTyping(); break;
+	}
+}
+
+static void DrawAddPicker( int winW, int winH )
+{
+	g_hits.clear();   // only the picker is clickable while it's open
+	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
+	bool osk = g_fullscreen || g_padNav;
+	const int w = std::min( g_addStep == 3 && osk ? 500 : 460, winW - 32 );
+	std::vector<std::pair<int, std::string>> steam;
+	bool done = g_addStep == 2 ? Library::SearchResults( steam ) : false;
+	int rows = g_addStep == 1 ? ( int )g_addNames.size() + 1 : g_addStep == 2 ? ( int )steam.size() + 2 : 0;
+	int h = g_addStep == 3 ? ( osk ? 110 + 60 + 5 * 44 + 60 : 110 + 60 + 50 ) : 110 + rows * 40 + 50;
+	int x = ( winW - w ) / 2, y = std::max( 16, ( winH - h ) / 2 );
+	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
+	int cy = y + 18;
+	const char *verb = g_addEdit >= 0 ? "Scrape" : "Add";
+	if ( g_addStep == 1 )
+	{
+		UIText( std::string( verb ) + ": what's this game called?", x + 20, cy, 19, true, kText, 0, w - 40 );
+		UIText( "Pick a name from the game's folder, exe or file details.", x + 20, cy + 30, 13, false, kMuted, 0, w - 40 );
+		cy += 64;
+		for ( size_t i = 0; i < g_addNames.size(); ++i, cy += 40 ) PanelButton( { x + 20, cy, w - 40, 34 }, g_addNames[ i ], HIT_PICKNAME, ( int )i );
+		PanelButton( { x + 20, cy, w - 40, 34 }, "Type your own name...", HIT_PICKNAME, -2, false );
+	}
+	else if ( g_addStep == 2 )
+	{
+		UIText( "Which Steam game is it?", x + 20, cy, 19, true, kText, 0, w - 40 );
+		std::string note = !done ? "Searching Steam for \"" + g_searchTerm + "\"..." : steam.empty() ? "Steam has nothing called \"" + g_searchTerm + "\"." : "Steam results for \"" + g_searchTerm + "\". The name stays \"" + g_addName + "\".";
+		UIText( note, x + 20, cy + 30, 13, false, kMuted, 0, w - 40 );
+		cy += 64;
+		for ( size_t i = 0; i < steam.size(); ++i, cy += 40 )
+		{
+			SDL_Rect r = { x + 20, cy, w - 40, 34 };
+			PanelButton( r, steam[ i ].second, HIT_PICKSTEAM, ( int )i );
+			UIText( "app " + std::to_string( steam[ i ].first ), r.x + r.w - 14, r.y + 10, 12, false, kMuted, 2 );
+		}
+		PanelButton( { x + 20, cy, w - 40, 34 }, "Search Steam for something else...", HIT_PICKSTEAM, -2, false );
+		cy += 40;
+		PanelButton( { x + 20, cy, w - 40, 34 }, "None of these (no cover or details)", HIT_PICKSTEAM, -1, false );
+	}
+	else
+	{
+		UIText( g_typeFor == 0 ? "Type the game's name" : g_typeFor == 2 ? "Search cover art for" : "Search Steam for", x + 20, cy, 19, true, kText, 0, w - 40 );
+		cy += 40;
+		SDL_Rect box = { x + 20, cy, w - 40, 40 };
+		FillRound( box.x, box.y, box.w, box.h, 8, Rgba( 18, 20, 26 ) );
+		int tw = UIText( g_typeText, box.x + 12, box.y + 10, 17, true, kText, 0, box.w - 30 );
+		if ( ( SDL_GetTicks() / 500 ) % 2 == 0 ) Fill( box.x + 14 + tw, box.y + 10, 2, 21, kText );
+		cy += 56;
+		if ( osk ) DrawKeyboard( x + ( w - ( 10 * 46 - 6 ) ) / 2, cy );
+		else
+		{
+			UIText( "Press Enter when done.", x + 20, cy, 13, false, kMuted, 0, w - 40 );
+			SDL_Rect ok = { x + w - 110, y + h - 46, 90, 30 };
+			FillRound( ok.x, ok.y, ok.w, ok.h, 15, Hover( ok ) ? Rgba( 70, 170, 100 ) : kAccent );
+			UIText( "Done", ok.x + ok.w / 2, ok.y + 6, 14, true, Rgba( 10, 30, 14 ), 1 );
+			g_hits.push_back( { ok, HIT_KEY, "", 0, KEY_DONE } );
+		}
+	}
+	// Back (to the step before) and Cancel
+	if ( g_addStep >= 2 )
+	{
+		SDL_Rect back = { x + 20, y + h - 46, 80, 30 };
+		FillRound( back.x, back.y, back.w, back.h, 15, Hover( back ) ? kCardHi : Rgba( 44, 48, 60 ) );
+		UIText( "Back", back.x + back.w / 2, back.y + 6, 14, true, kText, 1 );
+		g_hits.push_back( { back, HIT_PICKBACK, "", 0 } );
+	}
+	if ( g_addStep != 3 || osk )
+	{
+		SDL_Rect cancel = { x + w - 110, y + h - 46, 90, 30 };
+		FillRound( cancel.x, cancel.y, cancel.w, cancel.h, 15, Hover( cancel ) ? kCardHi : Rgba( 44, 48, 60 ) );
+		UIText( "Cancel", cancel.x + cancel.w / 2, cancel.y + 6, 14, true, kText, 1 );
+		g_hits.push_back( { cancel, HIT_PICKCANCEL, "", 0 } );
+	}
+}
+
+// Game options (B on a game, or right-click): Launch, Scrape, Remove
+static void DrawGameMenu( int winW, int winH )
+{
+	auto &games = Library::Games();
+	if ( g_menuGame < 0 || g_menuGame >= ( int )games.size() ) { g_menuGame = -1; return; }
+	g_hits.clear();
+	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
+	int w = std::min( 360, winW - 32 ), h = 70 + 5 * 42 + 10;
+	int x = ( winW - w ) / 2, y = ( winH - h ) / 2;
+	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
+	UIText( games[ g_menuGame ].name, x + 20, y + 18, 19, true, kText, 0, w - 40 );
+	static const char *items[ 5 ] = { "Launch", "Scrape (pick name and Steam entry again)", "Change cover art", "Remove from library", "Close" };
+	for ( int i = 0; i < 5; ++i ) PanelButton( { x + 20, y + 60 + i * 42, w - 40, 36 }, items[ i ], HIT_GMENU, i, i == 0 );
+}
+
+
+// Cover art picker: candidates from Steam, SteamGridDB and OpenRetro side by side
+static void StartCovers( int i )
+{
+	auto &games = Library::Games();
+	if ( i < 0 || i >= ( int )games.size() ) return;
+	g_coverGame = i;
+	g_coverTerm = games[ i ].name;
+	Library::FindCovers( i, g_coverTerm );
+}
+
+struct PickTex { SDL_Texture *tex = nullptr; int w = 0, h = 0; };
+static std::unordered_map<std::string, PickTex> g_pickTex;
+
+static PickTex &PickPreview( const CoverPick &pk, int boxW, int boxH )
+{
+	std::string key = pk.thumb + "@" + std::to_string( ( int )( g_drawScale * 100 ) );
+	auto it = g_pickTex.find( key );
+	if ( it != g_pickTex.end() ) return it->second;
+	if ( g_pickTex.size() > 120 )
+	{
+		for ( auto &kv : g_pickTex ) if ( kv.second.tex ) SDL_DestroyTexture( kv.second.tex );
+		g_pickTex.clear();
+	}
+	PickTex t;
+	int w = boxW, h = pk.portrait ? boxH : boxW * 215 / 460;
+	Image img;
+	if ( LoadImageFile( Widen( pk.thumb ), ( int )lroundf( w * g_drawScale ), ( int )lroundf( h * g_drawScale ), img ) )
+	{
+		t.tex = MakeTexture( img.px.data(), img.w, img.h );
+		t.w = w; t.h = h;
+	}
+	return g_pickTex[ key ] = t;
+}
+
+static void DrawCoverPicker( int winW, int winH )
+{
+	auto &games = Library::Games();
+	if ( g_coverGame < 0 || g_coverGame >= ( int )games.size() ) { g_coverGame = -1; return; }
+	g_hits.clear();
+	Fill( 0, 0, winW, winH, Rgba( 0, 0, 0, 170 ) );
+	std::vector<CoverPick> picks;
+	std::vector<std::string> notes;
+	bool done = Library::CoverResults( picks, notes );
+	const int tw = 120, th = 180, gap = 14, cellH = th + 34;
+	int w = std::min( 6 * ( tw + gap ) - gap + 40, winW - 32 );
+	int cols = std::max( 1, ( w - 40 + gap ) / ( tw + gap ) );
+	int rows = std::max( 1, ( ( int )picks.size() + cols - 1 ) / cols );
+	int maxRows = std::max( 1, ( winH - 260 - ( int )notes.size() * 18 ) / ( cellH + gap ) );
+	rows = std::min( rows, maxRows );
+	int h = 84 + ( int )notes.size() * 18 + rows * ( cellH + gap ) + 60;
+	int x = ( winW - w ) / 2, y = std::max( 16, ( winH - h ) / 2 );
+	FillRound( x, y, w, h, 14, Rgba( 30, 33, 42 ) );
+	UIText( "Cover art for " + games[ g_coverGame ].name, x + 20, y + 18, 19, true, kText, 0, w - 40 );
+	std::string status = !done ? "Looking on Steam, SteamGridDB and OpenRetro for \"" + g_coverTerm + "\"..." :
+		picks.empty() ? "Nothing found for \"" + g_coverTerm + "\"." : "Pick one. Results for \"" + g_coverTerm + "\".";
+	UIText( status, x + 20, y + 48, 13, false, kMuted, 0, w - 40 );
+	int cy = y + 72;
+	for ( auto &n : notes ) { UIText( n, x + 20, cy, 12, false, Rgba( 220, 170, 90 ), 0, w - 40 ); cy += 18; }
+	cy += 6;
+	int shown = std::min( ( int )picks.size(), rows * cols );
+	for ( int i = 0; i < shown; ++i )
+	{
+		int cx = x + 20 + ( i % cols ) * ( tw + gap ), ry = cy + ( i / cols ) * ( cellH + gap );
+		SDL_Rect cell = { cx, ry, tw, cellH };
+		bool hov = Hover( cell );
+		if ( hov ) FillRound( cx - 3, ry - 3, tw + 6, th + 6, 10, kAccent );
+		FillRound( cx, ry, tw, th, 8, kCard );
+		PickTex &t = PickPreview( picks[ i ], tw, th );
+		if ( t.tex )
+		{
+			SDL_FRect dst = { ( float )cx, ( float )( ry + ( th - t.h ) / 2 ), ( float )t.w, ( float )t.h };
+			SDL_RenderCopyF( g_ren, t.tex, nullptr, &dst );
+		}
+		UIText( picks[ i ].source, cx + 2, ry + th + 4, 12, true, kText, 0, tw - 4 );
+		UIText( picks[ i ].label, cx + 2, ry + th + 19, 11, false, kMuted, 0, tw - 4 );
+		g_hits.push_back( { cell, HIT_COVERPICK, "", i } );
+	}
+	SDL_Rect more = { x + 20, y + h - 46, 230, 30 };
+	FillRound( more.x, more.y, more.w, more.h, 15, Hover( more ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Search for a different name...", more.x + more.w / 2, more.y + 6, 14, true, kText, 1 );
+	g_hits.push_back( { more, HIT_COVERMORE, "", 0 } );
+	SDL_Rect cancel = { x + w - 110, y + h - 46, 90, 30 };
+	FillRound( cancel.x, cancel.y, cancel.w, cancel.h, 15, Hover( cancel ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Cancel", cancel.x + cancel.w / 2, cancel.y + 6, 14, true, kText, 1 );
+	g_hits.push_back( { cancel, HIT_COVERCLOSE, "", 0 } );
+}
+
+// ---------------------------------------------------------------------------
+// Joining in full screen: each pad shows dimmed with "Press Start to join". Start
+// joins, left / right picks who's playing (from the Players tab), the bottom face
+// button accepts. The first pad to join drives the menus; if it leaves or is
+// unplugged, the next one to have joined takes over.
+// ---------------------------------------------------------------------------
+struct JoinState { int stage = 0; int choice = 0; int order = 0; std::string name; };   // stage 0 waiting, 1 choosing, 2 joined
+static std::map<std::string, JoinState> g_join;     // by pad id
+static std::string g_menuPadId;                     // joined pad that drives the menus
+static int g_joinOrder = 0;
+
+static bool JoinActive() { return g_fullscreen && g_uiMode == UI_FULL && g_tab == 0; }
+
+static Pad *PadByInst( SDL_JoystickID inst )
+{
+	for ( auto &p : g_hub.pads ) if ( p.inst == inst ) return &p;
+	return nullptr;
+}
+
+static const Pad *MenuPad()
+{
+	for ( auto &p : g_hub.pads ) if ( p.id == g_menuPadId ) return &p;
+	return nullptr;
+}
+
+// Who a pad can join as: everyone on the Players tab, then a new player, then Guest
+static std::vector<std::string> JoinChoices()
+{
+	std::vector<std::string> c;
+	for ( auto &p : g_hub.people ) c.push_back( p.name );
+	c.push_back( "New player" );
+	c.push_back( "Guest" );
+	return c;
+}
+
+// Drop pads that went away; hand the menus to the next pad that joined
+static void TidyJoins()
+{
+	for ( auto it = g_join.begin(); it != g_join.end(); )
+	{
+		bool there = false;
+		for ( auto &p : g_hub.pads ) if ( p.id == it->first ) there = true;
+		it = there ? std::next( it ) : g_join.erase( it );
+	}
+	auto joined = []( const JoinState &js ) { return js.order > 0 && js.stage >= 1; };   // re-picking still counts
+	auto menu = g_join.find( g_menuPadId );
+	if ( menu != g_join.end() && joined( menu->second ) ) return;
+	g_menuPadId.clear();
+	int best = 1 << 30;
+	for ( auto &kv : g_join )
+		if ( joined( kv.second ) && kv.second.order < best ) { best = kv.second.order; g_menuPadId = kv.first; }
+}
+
+static void StartChoosing( Pad &p, JoinState &js )
+{
+	std::vector<std::string> c = JoinChoices();
+	js.stage = 1;
+	js.choice = ( int )c.size() - 2;   // New player, unless someone free is on the list
+	auto it = std::find( c.begin(), c.end(), js.name );
+	if ( !js.name.empty() && it != c.end() ) { js.choice = ( int )( it - c.begin() ); return; }
+	for ( size_t i = 0; i < g_hub.people.size(); ++i )
+	{
+		bool taken = false;
+		for ( auto &kv : g_join ) if ( kv.first != p.id && kv.second.stage == 2 && kv.second.name == c[ i ] ) taken = true;
+		if ( !taken ) { js.choice = ( int )i; return; }
+	}
+}
+
+static void AcceptJoin( Pad &p, JoinState &js )
+{
+	std::vector<std::string> c = JoinChoices();
+	js.choice = std::clamp( js.choice, 0, ( int )c.size() - 1 );
+	if ( js.choice == ( int )c.size() - 2 )   // a new player, added to the Players tab
+	{
+		std::string name = "Player " + std::to_string( g_hub.people.size() + 1 );
+		g_hub.AddPerson( name );
+		js.name = name;
+	}
+	else js.name = c[ js.choice ];
+	js.stage = 2;
+	if ( !js.order ) js.order = ++g_joinOrder;
+	TidyJoins();
+}
+
+// Button names for the pad in control: PlayStation shapes, else letters
+static bool IsPlayStation( int type ) { return type == PADTYPE_PS3 || type == PADTYPE_PS4 || type == PADTYPE_PS5; }
+
+static void Line( float x0, float y0, float x1, float y1, float w, SDL_Color c )
+{
+	float dx = x1 - x0, dy = y1 - y0, len = sqrtf( dx * dx + dy * dy );
+	if ( len <= 0 ) return;
+	float nx = -dy / len * w / 2, ny = dx / len * w / 2;
+	SDL_FPoint q[ 4 ] = { { x0 + nx, y0 + ny }, { x1 + nx, y1 + ny }, { x1 - nx, y1 - ny }, { x0 - nx, y0 - ny } };
+	FillQuad( q, c );
+}
+
+// One face button drawn as it looks on the pad. b: 0 bottom (A / Cross), 1 right (B / Circle),
+// 2 left (X / Square), 3 top (Y / Triangle).
+static void ButtonGlyph( float cx, float cy, int b, int type )
+{
+	if ( IsPlayStation( type ) )
+	{
+		static const SDL_Color col[ 4 ] = { Rgba( 124, 178, 232 ), Rgba( 255, 102, 102 ), Rgba( 214, 145, 206 ), Rgba( 64, 226, 160 ) };
+		FillArc( cx, cy, 0, 13, 0, 360, Rgba( 24, 26, 32 ), Rgba( 24, 26, 32 ) );
+		FillArc( cx, cy, 11.5f, 13, 0, 360, Rgba( 90, 96, 112 ), Rgba( 90, 96, 112 ) );
+		SDL_Color c = col[ b ];
+		if ( b == 0 ) { Line( cx - 5, cy - 5, cx + 5, cy + 5, 2.2f, c ); Line( cx - 5, cy + 5, cx + 5, cy - 5, 2.2f, c ); }
+		else if ( b == 1 ) FillArc( cx, cy, 4.2f, 6.4f, 0, 360, c, c );
+		else if ( b == 2 ) { Line( cx - 5, cy - 5, cx + 5, cy - 5, 2, c ); Line( cx + 5, cy - 6, cx + 5, cy + 6, 2, c ); Line( cx + 5, cy + 5, cx - 5, cy + 5, 2, c ); Line( cx - 5, cy + 6, cx - 5, cy - 6, 2, c ); }
+		else { Line( cx, cy - 6, cx + 6, cy + 4.5f, 2, c ); Line( cx + 6.5f, cy + 4.5f, cx - 6.5f, cy + 4.5f, 2, c ); Line( cx - 6, cy + 4.5f, cx, cy - 6, 2, c ); }
+		return;
+	}
+	if ( type == PADTYPE_UNKNOWN )
+	{
+		// no idea what's printed on it: a diamond of four dots with this one lit
+		static const int dx[ 4 ] = { 0, 9, -9, 0 }, dy[ 4 ] = { 9, 0, 0, -9 };
+		static const SDL_Color lit[ 4 ] = { Rgba( 92, 200, 120 ), Rgba( 230, 90, 80 ), Rgba( 80, 140, 240 ), Rgba( 240, 200, 70 ) };
+		FillArc( cx, cy, 0, 17, 0, 360, Rgba( 0, 0, 0, 150 ), Rgba( 0, 0, 0, 150 ) );
+		for ( int k = 0; k < 4; ++k )
+		{
+			bool on = k == b;
+			SDL_Color c = on ? lit[ k ] : Rgba( 120, 126, 140 );
+			FillArc( cx + dx[ k ], cy + dy[ k ], 0, on ? 5.5f : 3.5f, 0, 360, c, c );
+		}
+		return;
+	}
+	// Xbox colours; Nintendo and others: plain letters (SDL reports buttons by their printed letter)
+	bool xbox = type == PADTYPE_XBOX360 || type == PADTYPE_XBOXONE;
+	static const SDL_Color col[ 4 ] = { Rgba( 92, 200, 120 ), Rgba( 230, 90, 80 ), Rgba( 80, 140, 240 ), Rgba( 240, 200, 70 ) };
+	SDL_Color bg = xbox ? col[ b ] : Rgba( 70, 74, 88 );
+	FillArc( cx, cy, 0, 13, 0, 360, bg, bg );
+	static const char *letters[ 4 ] = { "A", "B", "X", "Y" };
+	UIText( letters[ b ], ( int )cx, ( int )cy - 9, 15, true, xbox ? Rgba( 16, 18, 24 ) : kText, 1 );
+}
+
+static std::string ButtonName( int b, int type )
+{
+	static const char *ps[ 4 ] = { "Cross", "Circle", "Square", "Triangle" }, *abxy[ 4 ] = { "A", "B", "X", "Y" };
+	return IsPlayStation( type ) ? ps[ b ] : abxy[ b ];
+}
+
+// Face-button hints, bottom right, in the style of the pad in control
+static void DrawHints( int winW, int winH, const std::vector<std::pair<int, std::string>> &hints, int type )
+{
+	int x = winW - 20, y = winH - 40;
+	for ( int i = ( int )hints.size() - 1; i >= 0; --i )
+	{
+		const std::string &label = hints[ i ].second;
+		int tw = TextWidth( label, 15, true );
+		x -= tw;
+		UIText( label, x, y + 4, 15, true, kText );
+		x -= 34;
+		ButtonGlyph( ( float )( x + 13 ), ( float )( y + 13 ), hints[ i ].first, type );
+		x -= 24;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Pad navigation (Full interface, Home page, while Pad Hub has focus)
+// ---------------------------------------------------------------------------
+static bool NavActive() { return JoinActive() && !g_menuPadId.empty(); }   // mouse only outside full screen
+
+static bool Navigable( const Hit &h )
+{
+	if ( g_addStep || g_menuGame >= 0 || g_coverGame >= 0 ) return true;   // everything in an open panel
+	return h.kind == HIT_GADD || h.kind == HIT_GLAUNCH;
+}
+
+static int FocusIndex()
+{
+	for ( size_t i = 0; i < g_hits.size(); ++i )
+		if ( Navigable( g_hits[ i ] ) && g_hits[ i ].kind == g_focus.kind && g_hits[ i ].arg == g_focus.arg && g_hits[ i ].arg2 == g_focus.arg2 ) return ( int )i;
+	return -1;
+}
+
+static void FocusOn( const Hit &h ) { g_focus.kind = h.kind; g_focus.arg = h.arg; g_focus.arg2 = h.arg2; }
+
+static bool FocusFirst()
+{
+	for ( auto &h : g_hits ) if ( Navigable( h ) ) { FocusOn( h ); return true; }
+	return false;
+}
+
+static void MoveFocus( int dx, int dy )
+{
+	int cur = FocusIndex();
+	if ( cur < 0 ) { FocusFirst(); return; }
+	const SDL_Rect &c = g_hits[ cur ].r;
+	float cx = c.x + c.w / 2.0f, cy = c.y + c.h / 2.0f;
+	int best = -1;
+	float bestScore = 1e9f;
+	for ( size_t i = 0; i < g_hits.size(); ++i )
+	{
+		if ( ( int )i == cur || !Navigable( g_hits[ i ] ) ) continue;
+		const SDL_Rect &r = g_hits[ i ].r;
+		float ex = r.x + r.w / 2.0f - cx, ey = r.y + r.h / 2.0f - cy;
+		float along = dx ? ex * dx : ey * dy, across = fabsf( dx ? ey : ex );
+		if ( along <= 1 ) continue;
+		float score = along + across * 2.5f;
+		if ( score < bestScore ) { bestScore = score; best = ( int )i; }
+	}
+	if ( best >= 0 ) FocusOn( g_hits[ best ] );
+}
+
+static void OnMouseDown( int mx, int my );
+static void ActivateFocus()
+{
+	int cur = FocusIndex();
+	if ( cur < 0 ) { FocusFirst(); return; }
+	const SDL_Rect r = g_hits[ cur ].r;
+	OnMouseDown( r.x + r.w / 2, r.y + r.h / 2 );
+}
+
+// SDL buttons: 0 A (bottom), 1 B (right), 2 X (left), 3 Y (top), 6 Start, 11-14 d-pad
+static void PadButton( int b )
+{
+	g_padNav = true;
+	g_mouseX = g_mouseY = -1;   // no mouse hover while the pad drives
+	if ( b == 11 ) MoveFocus( 0, -1 );
+	else if ( b == 12 ) MoveFocus( 0, 1 );
+	else if ( b == 13 ) MoveFocus( -1, 0 );
+	else if ( b == 14 ) MoveFocus( 1, 0 );
+	else if ( b == 0 ) ActivateFocus();
+	else if ( g_addStep == 3 )
+	{
+		if ( b == 1 ) { if ( g_typeText.empty() ) TypeBack(); else TypeBackspace(); }
+		else if ( b == 2 ) PressKey( 0, KEY_SPACE );
+		else if ( b == 3 || b == 6 ) FinishTyping();
+	}
+	else if ( b == 1 )
+	{
+		if ( g_addStep == 2 ) g_addStep = 1;
+		else if ( g_addStep == 1 ) CloseAdd();
+		else if ( g_menuGame >= 0 ) g_menuGame = -1;
+		else if ( g_coverGame >= 0 ) g_coverGame = -1;
+		else
+		{
+			int cur = FocusIndex();
+			if ( cur >= 0 && g_hits[ cur ].kind == HIT_GLAUNCH ) g_menuGame = g_hits[ cur ].arg;
+		}
+	}
+}
+
+// Every pad press in full screen: joining, picking who's playing, then (for the pad
+// in control) the menus. Back / Select leaves.
+static void JoinButton( SDL_JoystickID inst, int b )
+{
+	Pad *p = PadByInst( inst );
+	if ( !p ) return;
+	TidyJoins();
+	JoinState &js = g_join[ p->id ];
+	if ( js.stage == 0 )
+	{
+		if ( b == 6 ) { js.order = 0; StartChoosing( *p, js ); }
+		return;
+	}
+	if ( js.stage == 1 )
+	{
+		int n = ( int )JoinChoices().size();
+		if ( b == 13 ) js.choice = ( js.choice + n - 1 ) % n;
+		else if ( b == 14 ) js.choice = ( js.choice + 1 ) % n;
+		else if ( b == 0 ) AcceptJoin( *p, js );
+		else if ( b == 1 ) { js.stage = js.order ? 2 : 0; }   // back out (to joined, if re-picking)
+		return;
+	}
+	bool panel = g_addStep || g_menuGame >= 0 || g_coverGame >= 0;
+	if ( b == 4 && !panel ) { js.stage = 0; js.order = 0; TidyJoins(); return; }   // Back / Select: leave
+	if ( p->id != g_menuPadId ) { if ( b == 6 ) StartChoosing( *p, js ); return; }
+	if ( b == 6 && !panel ) { StartChoosing( *p, js ); return; }   // Start: pick a different player
+	PadButton( b );
+}
+
+// Focus ring and button hints, drawn last
+static void DrawPadOverlay( int winW, int winH )
+{
+	if ( JoinActive() && g_menuPadId.empty() && !g_hub.pads.empty() )
+	{
+		std::string t = "Press Start on a controller to join";
+		int tw = TextWidth( t, 15, true );
+		FillRound( winW - tw - 44, winH - 46, tw + 28, 32, 16, Rgba( 0, 0, 0, 150 ) );
+		UIText( t, winW - 30 - tw, winH - 39, 15, true, kText );
+	}
+	if ( !NavActive() ) return;
+	if ( g_padNav )
+	{
+		int cur = FocusIndex();
+		if ( cur < 0 && FocusFirst() ) cur = FocusIndex();
+		if ( cur >= 0 )
+		{
+			SDL_Rect r = g_hits[ cur ].r;
+			SDL_Color c = Rgba( 120, 220, 255 );
+			Fill( r.x - 4, r.y - 4, r.w + 8, 3, c );
+			Fill( r.x - 4, r.y + r.h + 1, r.w + 8, 3, c );
+			Fill( r.x - 4, r.y - 4, 3, r.h + 8, c );
+			Fill( r.x + r.w + 1, r.y - 4, 3, r.h + 8, c );
+		}
+	}
+	std::vector<std::pair<int, std::string>> hints;
+	if ( g_addStep == 3 ) hints = { { 0, "Type" }, { 1, "Delete" }, { 2, "Space" }, { 3, "Done" } };
+	else if ( g_addStep || g_menuGame >= 0 || g_coverGame >= 0 ) hints = { { 0, "Select" }, { 1, "Back" } };
+	else
+	{
+		int cur = FocusIndex();
+		bool onAdd = cur >= 0 && g_hits[ cur ].kind == HIT_GADD;
+		hints = onAdd ? std::vector<std::pair<int, std::string>>{ { 0, "Add game" } } : std::vector<std::pair<int, std::string>>{ { 0, "Launch" }, { 1, "Options" } };
+	}
+	const Pad *mp = MenuPad();
+	DrawHints( winW, winH, hints, mp ? mp->type : PADTYPE_UNKNOWN );
+}
+
+static std::string Initials( const std::string &name )
+{
+	std::string o;
+	bool start = true;
+	for ( char c : name )
+	{
+		if ( isalnum( ( unsigned char )c ) ) { if ( start && o.size() < 3 ) o += ( char )toupper( ( unsigned char )c ); start = false; }
+		else start = true;
+	}
+	return o.empty() ? "?" : o;
+}
+
+static void DrawLibrary( const SDL_Rect &area )
+{
+	SDL_RenderSetClipRect( g_ren, &area );
+	auto &games = Library::Games();
+	int x0 = area.x + 24, y = area.y + 18 - g_scroll;
+	UIText( "Game library", x0, y, 19, true, kText );
+	UIText( std::to_string( games.size() ) + ( games.size() == 1 ? " game" : " games" ) + "  \xC2\xB7  click a game to start it",
+		x0 + TextWidth( "Game library", 19, true ) + 14, y + 5, 13, false, kMuted, 0, area.w - 200 );
+	y += 44;
+	int cols = std::max( 1, ( area.w - 48 + kTileGap ) / ( kTileW + kTileGap ) );
+	std::vector<std::string> running = g_hub.AppNames();
+	auto visibleHit = [ & ]( SDL_Rect r, HitKind k, int arg ) {
+		int top = std::max( r.y, area.y ), bot = std::min( r.y + r.h, area.y + area.h );
+		if ( bot > top ) g_hits.push_back( { { r.x, top, r.w, bot - top }, k, "", arg } );
+	};
+	for ( int i = 0; i <= ( int )games.size(); ++i )
+	{
+		int tx = x0 + ( i % cols ) * ( kTileW + kTileGap ), ty = y + ( i / cols ) * ( kTileH + kTileGap );
+		SDL_Rect tile = { tx, ty, kTileW, kTileH }, img = { tx, ty, kTileW, kTileImgH };
+		if ( ty > area.y + area.h || ty + kTileH < area.y ) continue;
+		bool hov = Hover( tile ) && Inside( area, g_mouseX, g_mouseY );
+		if ( i == 0 )
+		{
+			// the + tile
+			FillRound( img.x, img.y, img.w, img.h, 10, hov ? Rgba( 44, 50, 64 ) : Rgba( 30, 33, 42 ) );
+			FillRound( img.x + img.w / 2 - 30, img.y + img.h / 2 - 50, 60, 60, 30, hov ? kAccent : Rgba( 58, 64, 80 ) );
+			UIText( "+", img.x + img.w / 2, img.y + img.h / 2 - 50, 44, true, hov ? Rgba( 10, 30, 14 ) : kText, 1 );
+			UIText( "Add game", img.x + img.w / 2, img.y + img.h / 2 + 22, 15, true, kText, 1 );
+			UIText( "exe or shortcut", img.x + img.w / 2, img.y + img.h / 2 + 42, 12, false, kMuted, 1 );
+			visibleHit( tile, HIT_GADD, 0 );
+			continue;
+		}
+		const LibGame &g = games[ i - 1 ];
+		if ( hov ) FillRound( img.x - 3, img.y - 3, img.w + 6, img.h + 6, 12, kAccent );
+		FillRound( img.x, img.y, img.w, img.h, 10, kCard );
+		CoverTex *c = g.image.empty() ? nullptr : &Cover( g );
+		if ( c && c->tex )
+		{
+			SDL_FRect dst = { ( float )img.x, ( float )( img.y + ( g.cover ? 0 : ( img.h - c->h ) / 2 ) ), ( float )c->w, ( float )c->h };
+			SDL_RenderCopyF( g_ren, c->tex, nullptr, &dst );
+		}
+		else
+		{
+			UIText( Initials( g.name ), img.x + img.w / 2, img.y + img.h / 2 - 30, 40, true, Rgba( 120, 128, 150 ), 1 );
+			if ( !g.looked ) UIText( "Looking up on Steam...", img.x + img.w / 2, img.y + img.h / 2 + 30, 11, false, kMuted, 1, img.w - 8 );
+		}
+		bool on = false;
+		for ( auto &a : running ) if ( _stricmp( a.c_str(), g.name.c_str() ) == 0 ) on = true;
+		if ( on ) { FillRound( img.x + 8, img.y + 8, 64, 20, 10, kAccent ); UIText( "Running", img.x + 40, img.y + 11, 11, true, Rgba( 10, 30, 14 ), 1 ); }
+		if ( hov )
+		{
+			FillRound( img.x + img.w / 2 - 40, img.y + img.h - 40, 80, 28, 14, kAccent );
+			UIText( "Launch", img.x + img.w / 2, img.y + img.h - 35, 14, true, Rgba( 10, 30, 14 ), 1 );
+			SDL_Rect del = { img.x + img.w - 30, img.y + 6, 24, 24 };
+			FillRound( del.x, del.y, del.w, del.h, 12, Hover( del ) ? Rgba( 160, 60, 60 ) : Rgba( 20, 22, 28, 220 ) );
+			UIText( "x", del.x + 12, del.y + 3, 14, true, kText, 1 );
+			visibleHit( del, HIT_GDEL, i - 1 );   // before the tile, so it wins
+		}
+		UIText( g.name, tx + 2, ty + kTileImgH + 6, 13, true, kText, 0, kTileW - 4 );
+		std::string sub = !g.developer.empty() ? g.developer + ( g.year.empty() ? "" : "  \xC2\xB7  " + g.year ) : ( g.looked ? "Not on Steam" : "" );
+		UIText( sub, tx + 2, ty + kTileImgH + 25, 11, false, kMuted, 0, kTileW - 4 );
+		visibleHit( tile, HIT_GLAUNCH, i - 1 );
+	}
+	int rows = ( int )games.size() / cols + 1;
+	g_contentH = 62 + rows * ( kTileH + kTileGap ) + 10;
+	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - area.h ) );
+	SDL_RenderSetClipRect( g_ren, nullptr );
+}
+
+static void DrawCard( Pad &p, int x, int y, Uint32 now );
+static void DrawJoinCard( Pad &p, int x, int y, Uint32 now )
+{
+	JoinState &js = g_join[ p.id ];
+	if ( js.stage == 2 )
+	{
+		DrawCard( p, x, y, now );
+		bool menu = p.id == g_menuPadId;
+		std::string label = js.name + ( menu ? "  \xC2\xB7  menus" : "" );
+		int w = std::min( kCardW - 16, TextWidth( label, 12, true ) + 18 );
+		FillRound( x + 8, y + 8, w, 22, 11, menu ? Rgba( 230, 190, 70 ) : kAccent );
+		UIText( label, x + 8 + w / 2, y + 12, 12, true, Rgba( 16, 18, 24 ), 1, w - 10 );
+		return;
+	}
+	FillRound( x, y, kCardW, kCardH, 10, js.stage == 1 ? kCardHi : Rgba( 24, 26, 33 ) );
+	int ix = x + ( kCardW - kImgW ) / 2, iy = y + 8;
+	if ( SDL_Texture *pic = g_pics[ PicFor( p.type ) ] )
+	{
+		SDL_Rect dst = { ix, iy, kImgW, kImgH };
+		SDL_SetTextureAlphaMod( pic, js.stage == 1 ? 255 : 60 );
+		SDL_RenderCopy( g_ren, pic, nullptr, &dst );
+		SDL_SetTextureAlphaMod( pic, 255 );
+	}
+	int ty = iy + kImgH + 6, w = kCardW - 20;
+	if ( js.stage == 0 )
+	{
+		bool blink = ( now / 700 ) % 2 == 0;
+		UIText( "Press Start to Join", x + kCardW / 2, ty + 2, 15, true, blink ? kText : kMuted, 1, w );
+		UIText( p.type == PADTYPE_XBOXONE ? "Xbox One / Series" : Hub::TypeName( p.type ), x + kCardW / 2, ty + 24, 11, false, kMuted, 1, w );
+		return;
+	}
+	std::vector<std::string> c = JoinChoices();
+	js.choice = std::clamp( js.choice, 0, ( int )c.size() - 1 );
+	UIText( "<", x + 14, ty, 18, true, kMuted, 1 );
+	UIText( ">", x + kCardW - 14, ty, 18, true, kMuted, 1 );
+	UIText( c[ js.choice ], x + kCardW / 2, ty + 2, 15, true, kText, 1, kCardW - 56 );
+	UIText( ButtonName( 0, p.type ) + " to join  \xC2\xB7  " + ButtonName( 1, p.type ) + " to leave", x + kCardW / 2, ty + 26, 11, false, kMuted, 1, w );
+}
+
+static void DrawHome( int winW, int winH, Uint32 now )
+{
+	int n = ( int )g_hub.pads.size();
+	bool row = g_stripSide <= 1;
+	int top = kHeaderH, availH = winH - kHeaderH;
+	int stripH = kCardH + 2 * kGap, stripW = kCardW + 2 * kGap;
+	SDL_Rect strip, lib;
+	if ( row )
+	{
+		strip = { 0, g_stripSide == 0 ? top : winH - stripH, winW, stripH };
+		lib = { 0, g_stripSide == 0 ? top + stripH : top, winW, availH - stripH };
+	}
+	else
+	{
+		strip = { g_stripSide == 2 ? 0 : winW - stripW, top, stripW, availH };
+		lib = { g_stripSide == 2 ? stripW : 0, top, winW - stripW, availH };
+	}
+	if ( JoinActive() ) TidyJoins();
+	Fill( strip.x, strip.y, strip.w, strip.h, Rgba( 13, 15, 20 ) );
+	SDL_RenderSetClipRect( g_ren, &strip );
+	if ( n == 0 )
+		UIText( "No controllers connected", strip.x + strip.w / 2, strip.y + strip.h / 2 - 10, 15, true, kMuted, 1, strip.w - 16 );
+	int total = row ? n * kCardW + ( n - 1 ) * kGap : n * kCardH + ( n - 1 ) * kGap;
+	int span = row ? strip.w : strip.h;
+	int start = g_stripAlign == 0 ? kGap : g_stripAlign == 2 ? span - kGap - total : ( span - total ) / 2;
+	start = std::max( kGap, start );
+	for ( int i = 0; i < n; ++i )
+	{
+		int cx = row ? strip.x + start + i * ( kCardW + kGap ) : strip.x + kGap;
+		int cy = row ? strip.y + kGap : strip.y + start + i * ( kCardH + kGap );
+		if ( JoinActive() ) DrawJoinCard( g_hub.pads[ i ], cx, cy, now );
+		else DrawCard( g_hub.pads[ i ], cx, cy, now );
+	}
+	SDL_RenderSetClipRect( g_ren, nullptr );
+	DrawLibrary( lib );
+	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
+	DrawHeader( winW );
+	if ( g_addStep ) DrawAddPicker( winW, winH );
+	else if ( g_menuGame >= 0 ) DrawGameMenu( winW, winH );
+	else if ( g_coverGame >= 0 ) DrawCoverPicker( winW, winH );
+	DrawPadOverlay( winW, winH );
+}
+
+// Card and header sizes for the interface size picked in Settings
+static void ApplyUiMode()
+{
+	std::string m = g_hub.Setting( "ui_mode", "pads" );
+	g_uiMode = m == "minimal" ? UI_MINIMAL : m == "full" ? UI_FULL : UI_PADS;
+	bool mini = g_uiMode == UI_MINIMAL, compact = CompactCards();
+	kCardW = compact ? 180 : 260;
+	kCardH = compact ? 176 : 328;
+	kImgW = compact ? 156 : 236;
+	kImgH = compact ? 117 : 177;
+	kHeaderH = mini ? 44 : 64;
+	kMinW = mini ? 280 : 420;
+	g_picScale = 0;   // reload the pictures at the new size
+	if ( g_tab == 1 && mini ) g_tab = 0;
 }
 
 static void CommitEdit()
@@ -674,58 +1795,54 @@ static void StartEdit( int person, const std::string &text )
 
 static void Draw( Uint32 now )
 {
-	int winW, winH;
-	SDL_GetRendererOutputSize( g_ren, &winW, &winH );
+	int outW, outH;
+	SDL_GetRendererOutputSize( g_ren, &outW, &outH );
+	g_drawScale = DpiScale() * g_uiScale;
+	SDL_RenderSetScale( g_ren, g_drawScale, g_drawScale );
+	if ( g_picScale != g_drawScale ) LoadPics( g_drawScale );
+	int winW = ( int )( outW / g_drawScale ), winH = ( int )( outH / g_drawScale );   // drawing is in 96-DPI units
 	g_hits.clear();
 	SDL_SetRenderDrawBlendMode( g_ren, SDL_BLENDMODE_BLEND );
 	SDL_SetRenderDrawColor( g_ren, kBg.r, kBg.g, kBg.b, 255 );
 	SDL_RenderClear( g_ren );
 
-	if ( g_tab == 1 )
+	if ( g_tab == 0 && g_uiMode == UI_FULL ) { DrawHome( winW, winH, now ); return; }
+	if ( g_tab == 1 || g_tab == 2 )
 	{
-		DrawPeople( winW, winH );
+		if ( g_tab == 1 ) DrawPeople( winW, winH );
+		else DrawSettings( winW, winH );
 		DrawHeader( winW );
 		return;
 	}
-	int cols = std::max( 1, ( winW - 24 ) / ( kCardW + 24 ) );
 	int n = ( int )g_hub.pads.size();
+	int cols = g_layout == LAYOUT_ROW ? std::max( 1, n ) : g_layout == LAYOUT_COLUMN ? 1 : std::max( 1, ( winW - kGap ) / ( kCardW + kGap ) );
 	int rows = ( n + cols - 1 ) / cols;
-	g_contentH = rows * ( kCardH + 24 ) + 24;
+	int gridW = cols * kCardW + ( cols - 1 ) * kGap;
 	int viewH = winH - kHeaderH;
-	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
-	int gridW = cols * kCardW + ( cols - 1 ) * 24;
-	int x0 = std::max( 24, ( winW - gridW ) / 2 );
+	bool horiz = g_layout == LAYOUT_ROW;   // one row scrolls sideways
+	g_contentH = horiz ? gridW + 2 * kGap : rows * ( kCardH + kGap ) + kGap;
+	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - ( horiz ? winW : viewH ) ) );
+	int x0 = std::max( kGap, ( winW - gridW ) / 2 ) - ( horiz ? g_scroll : 0 );
+	int scrollY = horiz ? 0 : g_scroll;
 
 	SDL_Rect clip = { 0, kHeaderH, winW, viewH };
 	SDL_RenderSetClipRect( g_ren, &clip );
 	if ( n == 0 )
 	{
-		UIText( "No controllers connected", winW / 2, kHeaderH + 120, 24, true, kText, 1 );
-		UIText( "Plug a pad in or pair it over Bluetooth. Xbox 360, PS4 and PS5 pads show their lights here.", winW / 2, kHeaderH + 160, 15, false, kMuted, 1 );
+		UIText( "No controllers connected", winW / 2, kHeaderH + 60, 18, true, kText, 1, winW - 24 );
+		UIText( "Plug a pad in or pair it over Bluetooth.", winW / 2, kHeaderH + 90, 13, false, kMuted, 1, winW - 24 );
 	}
 	for ( int i = 0; i < n; ++i )
 	{
-		int cx = x0 + ( i % cols ) * ( kCardW + 24 );
-		int cy = kHeaderH + 24 + ( i / cols ) * ( kCardH + 24 ) - g_scroll;
-		if ( cy > winH || cy + kCardH < kHeaderH ) continue;
+		int cx = x0 + ( i % cols ) * ( kCardW + kGap );
+		int cy = kHeaderH + kGap + ( i / cols ) * ( kCardH + kGap ) - scrollY;
+		if ( cy > winH || cy + kCardH < kHeaderH || cx > winW || cx + kCardW < 0 ) continue;
 		DrawCard( g_hub.pads[ i ], cx, cy, now );
 	}
 	// hits under the header are not clickable
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
 	SDL_RenderSetClipRect( g_ren, nullptr );
 	DrawHeader( winW );
-}
-
-static void SliderTo( const Hit &h, int mx, bool remember )
-{
-	Pad *p = FindPad( h.pad );
-	if ( !p ) return;
-	int trackX = h.r.x + 8, trackW = h.r.w - 16;
-	int v = std::clamp( ( mx - trackX ) * 255 / std::max( 1, trackW ), 0, 255 );
-	int rgb[ 3 ] = { p->led[ 0 ], p->led[ 1 ], p->led[ 2 ] };
-	if ( !p->ledSet ) rgb[ 0 ] = rgb[ 1 ] = rgb[ 2 ] = 0;
-	rgb[ h.arg ] = v;
-	g_hub.SetPadLed( *p, rgb[ 0 ], rgb[ 1 ], rgb[ 2 ], remember );
 }
 
 static void CommitEdit();
@@ -738,8 +1855,79 @@ static void OnMouseDown( int mx, int my )
 		switch ( h.kind )
 		{
 		case HIT_TAB: g_tab = h.arg; g_scroll = 0; return;
+		case HIT_PSCROLL: g_peopleScrollX = std::clamp( g_peopleScrollX + h.arg * 262, 0, g_peopleScrollMax ); return;
+		case HIT_ANCHOR:
+			g_hub.SetSetting( "anchor", kAnchors[ h.arg ].key );
+			ApplyAnchor();
+			return;
+		case HIT_UIMODE:
+		{
+			static const char *keys[ 3 ] = { "minimal", "pads", "full" };
+			g_hub.SetSetting( "ui_mode", keys[ h.arg ] );
+			ApplyUiMode();
+			ApplyAnchor();
+			return;
+		}
+		case HIT_GADD: AddGameDialog(); return;
+		case HIT_FULLSCREEN: ToggleFullscreen(); return;
+		case HIT_PICKNAME:
+			if ( h.arg == -2 ) { StartTyping( 0, "" ); return; }
+			g_addName = g_addNames[ h.arg ];
+			if ( g_addAppId ) FinishAdd( g_addAppId );   // Steam shortcut: id known
+			else SearchSteamFor( g_addName );
+			return;
+		case HIT_PICKSTEAM:
+		{
+			if ( h.arg == -2 ) { StartTyping( 1, g_addName ); return; }
+			std::vector<std::pair<int, std::string>> steam;
+			Library::SearchResults( steam );
+			FinishAdd( h.arg >= 0 && h.arg < ( int )steam.size() ? steam[ h.arg ].first : 0 );
+			return;
+		}
+		case HIT_PICKBACK: if ( g_addStep == 3 ) TypeBack(); else g_addStep = 1; return;
+		case HIT_PICKCANCEL: CloseAdd(); return;
+		case HIT_KEY: PressKey( h.arg, h.arg2 ); return;
+		case HIT_GMENU:
+		{
+			int g = g_menuGame;
+			g_menuGame = -1;
+			if ( h.arg == 0 ) Library::Launch( g );
+			else if ( h.arg == 1 ) StartScrape( g );
+			else if ( h.arg == 2 ) StartCovers( g );
+			else if ( h.arg == 3 ) Library::Remove( g );
+			return;
+		}
+		case HIT_COVERPICK:
+		{
+			std::vector<CoverPick> picks;
+			std::vector<std::string> notes;
+			Library::CoverResults( picks, notes );
+			if ( h.arg >= 0 && h.arg < ( int )picks.size() ) Library::UseCover( g_coverGame, picks[ h.arg ] );
+			g_coverGame = -1;
+			return;
+		}
+		case HIT_COVERMORE: StartTyping( 2, g_coverTerm ); return;
+		case HIT_COVERCLOSE: g_coverGame = -1; return;
+		case HIT_SGDB:
+			if ( h.arg == 0 )
+			{
+				std::string k = ClipboardText(), key;
+				for ( char c : k ) if ( isalnum( ( unsigned char )c ) ) key += c;
+				if ( key.size() >= 16 && key.size() <= 128 ) { g_hub.SetSetting( "steamgriddb_key", key ); Library::SetSteamGridDbKey( key ); g_sgdbNote = "Key saved."; }
+				else g_sgdbNote = "The clipboard doesn't hold an API key. Copy it from SteamGridDB first.";
+			}
+			else if ( h.arg == 1 ) { g_hub.SetSetting( "steamgriddb_key", "" ); Library::SetSteamGridDbKey( "" ); g_sgdbNote = "Key removed."; }
+			else ShellExecuteW( nullptr, L"open", L"https://www.steamgriddb.com/profile/preferences/api", nullptr, nullptr, SW_SHOWNORMAL );
+			return;
+		case HIT_GLAUNCH: Library::Launch( h.arg ); return;
+		case HIT_GDEL: Library::Remove( h.arg ); return;
+		case HIT_TOGGLE:
+			if ( h.arg == 0 ) g_hub.SetSetting( "pads_off_on_exit", g_hub.Setting( "pads_off_on_exit", "1" ) == "1" ? "0" : "1" );
+			else if ( h.arg == 1 ) g_hub.SetSetting( "keep_led", g_hub.Setting( "keep_led", "1" ) == "1" ? "0" : "1" );
+			else SetStartup( !StartupEnabled() );
+			return;
 		case HIT_PADD:
-			g_hub.AddPerson( "Person " + std::to_string( g_hub.people.size() + 1 ) );
+			g_hub.AddPerson( "Player " + std::to_string( g_hub.people.size() + 1 ) );
 			StartEdit( ( int )g_hub.people.size() - 1, "" );
 			return;
 		case HIT_PNAME: if ( g_editPerson != h.arg ) StartEdit( h.arg, g_hub.people[ h.arg ].name ); return;
@@ -763,15 +1951,167 @@ static void OnMouseDown( int mx, int my )
 		if ( !p ) return;
 		switch ( h.kind )
 		{
-		case HIT_SWATCH: g_hub.SetPadLed( *p, kSwatches[ h.arg ].r, kSwatches[ h.arg ].g, kSwatches[ h.arg ].b, true ); break;
-		case HIT_DEFAULT: g_hub.ClearPadLed( *p ); break;
 		case HIT_RUMBLE: g_hub.Rumble( *p ); break;
-		case HIT_SLIDER: g_dragging = true; g_drag = h; SliderTo( h, mx, false ); break;
 		default: break;
 		}
 		return;
 	}
 	CommitEdit();   // clicked nothing: finish typing a name
+}
+
+// ---------------------------------------------------------------------------
+// Window anchoring
+// ---------------------------------------------------------------------------
+static BOOL CALLBACK FindSdlWindow( HWND h, LPARAM lp )
+{
+	wchar_t cls[ 32 ] = {};
+	GetClassNameW( h, cls, 32 );
+	if ( wcscmp( cls, L"SDL_app" ) ) return TRUE;
+	*( HWND * )lp = h;
+	return FALSE;
+}
+
+static HWND HubHwnd()
+{
+	static HWND cached = nullptr;
+	if ( cached && IsWindow( cached ) ) return cached;
+	HWND h = nullptr;
+	EnumThreadWindows( GetCurrentThreadId(), FindSdlWindow, ( LPARAM )&h );
+	return cached = h;
+}
+
+// Monitor scaling for the hub window (1.0 at 100%, 1.5 at 150%...)
+static float DpiScale()
+{
+	typedef UINT ( WINAPI *GetDpiForWindow_fn )( HWND );
+	static GetDpiForWindow_fn fn = ( GetDpiForWindow_fn )GetProcAddress( GetModuleHandleW( L"user32.dll" ), "GetDpiForWindow" );
+	HWND h = HubHwnd();
+	UINT dpi = fn && h ? fn( h ) : 0;
+	return dpi ? dpi / 96.0f : 1.0f;
+}
+
+// Frame size around a client area, at the window's DPI
+static void FrameSize( HWND h, int *fw, int *fh )
+{
+	typedef BOOL ( WINAPI *AdjustForDpi_fn )( RECT *, DWORD, BOOL, DWORD, UINT );
+	static AdjustForDpi_fn fn = ( AdjustForDpi_fn )GetProcAddress( GetModuleHandleW( L"user32.dll" ), "AdjustWindowRectExForDpi" );
+	RECT r = { 0, 0, 100, 100 };
+	DWORD style = ( DWORD )GetWindowLongW( h, GWL_STYLE ), ex = ( DWORD )GetWindowLongW( h, GWL_EXSTYLE );
+	if ( fn ) fn( &r, style, FALSE, ex, ( UINT )lroundf( DpiScale() * 96 ) );
+	else AdjustWindowRectEx( &r, style, FALSE, ex );
+	*fw = ( r.right - r.left ) - 100;
+	*fh = ( r.bottom - r.top ) - 100;
+}
+
+static void SetUiScale( float s ) { g_uiScale = s; }
+
+// A free (not anchored) window: 1320x760 at 100%, scaled for the monitor, centred
+static void PlaceFree( HWND h, const RECT &work )
+{
+	float dpi = DpiScale();
+	int workW = work.right - work.left, workH = work.bottom - work.top;
+	int fw, fh;
+	FrameSize( h, &fw, &fh );
+	SDL_SetWindowMinimumSize( g_window, ( int )( 470 * dpi ), ( int )( 420 * dpi ) );
+	int ow = std::min( ( int )( 1320 * dpi ) + fw, workW ), oh = std::min( ( int )( 760 * dpi ) + fh, workH );
+	SetWindowPos( h, nullptr, work.left + ( workW - ow ) / 2, work.top + ( workH - oh ) / 2, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE );
+}
+
+// Sizes and places the window for the anchor chosen on the Settings page.
+// Called when the anchor changes, when a pad comes or goes, and when the window is shown.
+static void ToggleFullscreen()
+{
+	g_fullscreen = !g_fullscreen;
+	SDL_SetWindowFullscreen( g_window, g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0 );
+	g_scroll = 0;
+	if ( !g_fullscreen ) ApplyAnchor();   // back to its corner/edge or maximised
+}
+
+static void ApplyAnchor( bool startup )
+{
+	if ( g_fullscreen ) return;   // full screen covers everything; re-anchored when it ends
+	HWND h = HubHwnd();
+	std::string key = g_hub.Setting( "anchor", "none" );
+	int a = kAnchorNone;
+	for ( int i = 0; i < 9; ++i ) if ( key == kAnchors[ i ].key ) a = i;
+
+	MONITORINFO mi = {};
+	mi.cbSize = sizeof( mi );
+	if ( !h || !GetMonitorInfoW( MonitorFromWindow( h, MONITOR_DEFAULTTOPRIMARY ), &mi ) ) return;
+	RECT work = mi.rcWork;
+	int workW = work.right - work.left, workH = work.bottom - work.top;
+
+	const AnchorDef &ad = kAnchors[ a ];
+	if ( g_uiMode == UI_FULL )
+	{
+		// Full: the window fills the screen; the anchor picks the edge the pads strip sits on
+		g_wasFull = true;
+		g_layout = LAYOUT_GRID;
+		SetUiScale( 1.0f );
+		g_stripSide = ad.row == 0 ? 0 : ad.row == 2 ? 1 : ad.col == 0 ? 2 : ad.col == 2 ? 3 : 0;   // Free: top
+		g_stripAlign = ad.row == 1 ? 0 : ad.col;
+		SDL_SetWindowMinimumSize( g_window, 100, 100 );
+		if ( IsWindowVisible( h ) ) ShowWindow( h, SW_MAXIMIZE );
+		else SetWindowPos( h, nullptr, work.left, work.top, workW, workH, SWP_NOZORDER | SWP_NOACTIVATE );
+		g_scroll = 0;
+		return;
+	}
+	bool leavingFull = g_wasFull;
+	g_wasFull = false;
+	if ( leavingFull && IsZoomed( h ) ) ShowWindow( h, SW_RESTORE );
+
+	if ( a == kAnchorNone )
+	{
+		if ( g_layout == LAYOUT_GRID && !startup && !leavingFull ) return;
+		// a normal free window
+		g_layout = LAYOUT_GRID;
+		SetUiScale( 1.0f );
+		PlaceFree( h, work );
+		g_scroll = 0;
+		return;
+	}
+
+	if ( IsWindowVisible( h ) && IsZoomed( h ) ) ShowWindow( h, SW_RESTORE );
+	int fw, fh;
+	FrameSize( h, &fw, &fh );
+	int availW = workW - fw, availH = workH - fh;
+
+	// window pixels per layout unit at 100% fit
+	float dpi = DpiScale();
+	int n = std::max( 1, ( int )g_hub.pads.size() );
+	int rowW = ( int )( std::max( kMinW, kGap + n * ( kCardW + kGap ) ) * dpi ), rowH = ( int )( ( kHeaderH + kCardH + 2 * kGap ) * dpi );
+	int colW = ( int )( std::max( kMinW, kCardW + 2 * kGap ) * dpi ), colH = ( int )( ( kHeaderH + kGap + n * ( kCardH + kGap ) ) * dpi );
+	float rowS = std::min( { 1.0f, ( float )availW / rowW, ( float )availH / rowH } );
+	float colS = std::min( { 1.0f, ( float )availH / colH, ( float )availW / colW } );
+	const AnchorDef &d = kAnchors[ a ];
+	bool row = d.row != 1 && ( d.col == 1 || rowS >= colS );   // top/bottom: row; sides: column; corners: bigger fit
+	float s = std::clamp( row ? rowS : colS, kMinScale, 1.0f );
+	int cw = std::min( availW, ( int )( ( row ? rowW : colW ) * s + 0.5f ) );
+	int ch = std::min( availH, ( int )( ( row ? rowH : colH ) * s + 0.5f ) );
+	g_layout = row ? LAYOUT_ROW : LAYOUT_COLUMN;
+	SetUiScale( s );
+	SDL_SetWindowMinimumSize( g_window, 100, 100 );
+	g_scroll = 0;
+
+	int ow = cw + fw, oh = ch + fh;
+	int x = d.col == 0 ? work.left : d.col == 2 ? work.right - ow : work.left + ( workW - ow ) / 2;
+	int y = d.row == 0 ? work.top : d.row == 2 ? work.bottom - oh : work.top + ( workH - oh ) / 2;
+	SetWindowPos( h, nullptr, x, y, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE );
+
+	// Windows 10/11 frames have an invisible resize border; nudge it off-screen so the
+	// visible edge meets the screen edge. (Skipped if the numbers look off, e.g. with DPI scaling.)
+	RECT wr, vis;
+	if ( GetWindowRect( h, &wr ) && SUCCEEDED( DwmGetWindowAttribute( h, DWMWA_EXTENDED_FRAME_BOUNDS, &vis, sizeof( vis ) ) ) )
+	{
+		int dl = vis.left - wr.left, dt = vis.top - wr.top, dr = wr.right - vis.right, db = wr.bottom - vis.bottom;
+		auto ok = []( int v ) { return v >= 0 && v <= 16; };
+		if ( ok( dl ) && ok( dt ) && ok( dr ) && ok( db ) )
+		{
+			int nx = x - ( d.col == 0 ? dl : d.col == 2 ? -dr : 0 );
+			int ny = y - ( d.row == 0 ? dt : d.row == 2 ? -db : 0 );
+			if ( nx != x || ny != y ) SetWindowPos( h, nullptr, nx, ny, ow, oh, SWP_NOZORDER | SWP_NOACTIVATE );
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -847,6 +2187,7 @@ static LRESULT CALLBACK MsgWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 		{
 			HMENU m = CreatePopupMenu();
 			AppendMenuW( m, MF_STRING, IDM_OPEN, L"Open Pad Hub" );
+			AppendMenuW( m, MF_STRING, IDM_SETTINGS, L"Settings" );
 			AppendMenuW( m, MF_SEPARATOR, 0, nullptr );
 			AppendMenuW( m, MF_STRING | ( StartupEnabled() ? MF_CHECKED : 0 ), IDM_STARTUP, L"Start with Windows" );
 			AppendMenuW( m, MF_STRING | ( g_hub.Setting( "keep_led", "1" ) == "1" ? MF_CHECKED : 0 ), IDM_KEEPLED, L"Keep light bar colours if a game resets them" );
@@ -860,6 +2201,7 @@ static LRESULT CALLBACK MsgWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 			PostMessage( hwnd, WM_NULL, 0, 0 );
 			DestroyMenu( m );
 			if ( cmd == IDM_OPEN ) g_wantShow = true;
+			else if ( cmd == IDM_SETTINGS ) { g_tab = 2; g_scroll = 0; g_wantShow = true; }
 			else if ( cmd == IDM_STARTUP ) SetStartup( !StartupEnabled() );
 			else if ( cmd == IDM_KEEPLED ) g_hub.SetSetting( "keep_led", g_hub.Setting( "keep_led", "1" ) == "1" ? "0" : "1" );
 			else if ( cmd == IDM_QUIT ) g_running = false;
@@ -867,6 +2209,8 @@ static LRESULT CALLBACK MsgWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 		return 0;
 	}
 	if ( msg == WM_SHOWHUB ) { g_wantShow = true; return 0; }
+	if ( msg == WM_QUITHUB ) { g_running = false; return 0; }
+	if ( msg == WM_CLOSE ) { g_running = false; return 0; }   // e.g. taskkill or an installer: quit properly (pads off) instead of being killed
 	if ( msg == WM_QUERYENDSESSION ) return TRUE;
 	if ( msg == WM_ENDSESSION ) { if ( wp ) g_running = false; return 0; }
 	if ( g_taskbarCreated && msg == g_taskbarCreated ) { AddTrayIcon(); return 0; }
@@ -903,10 +2247,27 @@ static HICON MakeIcon( const Image &img )
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
+// Pad pictures, scaled from the PNGs straight to the size they are drawn at
+static void LoadPics( float scale )
+{
+	g_picScale = scale;
+	std::wstring assets = ExeDir() + L"assets\\";
+	const wchar_t *files[ PIC_COUNT ] = { L"xbox360.png", L"ps4.png", L"ps5.png", L"xboxone.png" };
+	int w = std::max( 1, ( int )lroundf( kImgW * scale ) ), h = std::max( 1, ( int )lroundf( kImgH * scale ) );
+	for ( int i = 0; i < PIC_COUNT; ++i )
+	{
+		if ( g_pics[ i ] ) { SDL_DestroyTexture( g_pics[ i ] ); g_pics[ i ] = nullptr; }
+		Image img;
+		if ( LoadImageFile( assets + files[ i ], w, h, img ) ) g_pics[ i ] = MakeTexture( img.px.data(), img.w, img.h );
+		else Log( "Missing picture %ls", files[ i ] );
+	}
+}
+
 static void ShowHub()
 {
 	SDL_ShowWindow( g_window );
 	SDL_RestoreWindow( g_window );
+	ApplyAnchor();   // back to its corner/edge if it was moved
 	SDL_RaiseWindow( g_window );
 	HWND h = FindWindowW( L"SDL_app", L"Pad Hub" );
 	if ( h ) SetForegroundWindow( h );
@@ -916,11 +2277,20 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 {
 	int argc = 0;
 	wchar_t **argv = CommandLineToArgvW( GetCommandLineW(), &argc );
-	bool background = false, demo = false;
+	bool background = false, demo = false, quit = false;
 	std::wstring snapshot;
 	for ( int i = 1; i < argc; ++i )
 	{
+		// --test-covers "name" [steamgriddb key]: log what each cover source finds, then exit
+		if ( !wcscmp( argv[ i ], L"--test-covers" ) && i + 1 < argc )
+		{
+			if ( i + 2 < argc ) Library::SetSteamGridDbKey( Narrow( argv[ i + 2 ] ) );
+			Library::TestCovers( Narrow( argv[ i + 1 ] ) );
+			Library::Shutdown();
+			return 0;
+		}
 		if ( !wcscmp( argv[ i ], L"--background" ) ) background = true;
+		else if ( !wcscmp( argv[ i ], L"--quit" ) ) quit = true;
 		else if ( !wcscmp( argv[ i ], L"--demo" ) ) demo = true;
 		else if ( !wcscmp( argv[ i ], L"--people" ) ) g_tab = 1;
 		else if ( !wcscmp( argv[ i ], L"--snapshot" ) && i + 1 < argc ) { snapshot = argv[ ++i ]; demo = true; }
@@ -934,10 +2304,12 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 		if ( GetLastError() == ERROR_ALREADY_EXISTS )
 		{
 			HWND other = FindWindowW( kMsgClass, nullptr );
-			if ( other && !background ) PostMessageW( other, WM_SHOWHUB, 0, 0 );
+			if ( other && quit ) PostMessageW( other, WM_QUITHUB, 0, 0 );   // quit the running hub properly (pads off)
+			else if ( other && !background ) PostMessageW( other, WM_SHOWHUB, 0, 0 );
 			return 0;
 		}
 	}
+	if ( quit ) return 0;   // nothing running to quit
 
 	Log( "Pad Hub starting" );
 	CoInitializeEx( nullptr, COINIT_APARTMENTTHREADED );
@@ -960,7 +2332,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	SDL_SetHint( "SDL_VIDEO_ALLOW_SCREENSAVER", "1" );
 	SDL_SetHint( "SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0" );
 	SDL_SetHint( "SDL_RENDER_SCALE_QUALITY", "1" );
-	SDL_SetHint( "SDL_WINDOWS_DPI_AWARENESS", "unaware" );
+	SDL_SetHint( "SDL_WINDOWS_DPI_AWARENESS", "permonitorv2" );   // draw at the monitor's real resolution, not stretched by Windows
 	if ( SDL_Init( SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER ) != 0 )
 	{
 		Log( "SDL_Init failed: %s", SDL_GetError() );
@@ -988,13 +2360,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 
 	// pictures
 	std::wstring assets = ExeDir() + L"assets\\";
-	const wchar_t *files[ PIC_COUNT ] = { L"xbox360.png", L"ps4.png", L"ps5.png", L"xboxone.png" };
-	for ( int i = 0; i < PIC_COUNT; ++i )
-	{
-		Image img;
-		if ( LoadImageFile( assets + files[ i ], kImgW, kImgH, img ) ) g_pics[ i ] = MakeTexture( img.px.data(), img.w, img.h );
-		else Log( "Missing picture %ls", files[ i ] );
-	}
+	LoadPics( DpiScale() );
 	Image iconImg;
 	if ( LoadImageFile( assets + L"ps5.png", 32, 24, iconImg ) )
 	{
@@ -1036,8 +2402,13 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	g_msgWnd = CreateWindowExW( WS_EX_TOOLWINDOW, kMsgClass, L"Pad Hub", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr );
 	g_taskbarCreated = RegisterWindowMessageW( L"TaskbarCreated" );
 	AddTrayIcon();
+	Library::Load();
+	Library::SetSteamGridDbKey( g_hub.Setting( "steamgriddb_key" ) );
+	ApplyUiMode();
+	ApplyAnchor( true );
 
 	Uint32 lastDraw = 0, lastTip = 0;
+	size_t lastPadCount = g_hub.pads.size();
 	while ( g_running )
 	{
 		bool visible = ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_SHOWN ) && !( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_HIDDEN );
@@ -1051,29 +2422,61 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 				if ( e.window.event == SDL_WINDOWEVENT_CLOSE ) SDL_HideWindow( g_window ); // keep running in the tray
 				break;
 			case SDL_MOUSEMOTION:
-				g_mouseX = e.motion.x; g_mouseY = e.motion.y;
-				if ( g_dragging ) SliderTo( g_drag, e.motion.x, false );
+				// window pixels -> layout units (SDL only converts these when a logical size is set)
+				g_mouseX = ( int )( e.motion.x / g_drawScale ); g_mouseY = ( int )( e.motion.y / g_drawScale );
+				g_padNav = false;
 				break;
 			case SDL_MOUSEBUTTONDOWN:
-				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( e.button.x, e.button.y );
+			{
+				int mx = ( int )( e.button.x / g_drawScale ), my = ( int )( e.button.y / g_drawScale );
+				g_padNav = false;
+				if ( e.button.button == SDL_BUTTON_LEFT ) OnMouseDown( mx, my );
+				else if ( e.button.button == 3 && !g_addStep && g_menuGame < 0 && g_coverGame < 0 )   // right-click a game: its options
+					for ( auto &h : g_hits )
+						if ( h.kind == HIT_GLAUNCH && Inside( h.r, mx, my ) ) { g_menuGame = h.arg; break; }
 				break;
-			case SDL_MOUSEBUTTONUP:
-				if ( e.button.button == SDL_BUTTON_LEFT && g_dragging )
-				{
-					g_dragging = false;
-					SliderTo( g_drag, e.button.x, true );
-				}
-				break;
+			}
 			case SDL_MOUSEWHEEL:
-				g_scroll -= e.wheel.y * 60;
+				if ( g_tab == 0 && g_layout == LAYOUT_ROW ) g_scroll += ( e.wheel.x - e.wheel.y ) * 60;   // the row scrolls sideways
+				else if ( g_tab == 1 && ( e.wheel.x || g_mouseX >= g_peopleGamesX ) )   // Players: the games row scrolls sideways
+					g_peopleScrollX = std::clamp( g_peopleScrollX + ( e.wheel.x - e.wheel.y ) * 60, 0, g_peopleScrollMax );
+				else g_scroll -= e.wheel.y * 60;
 				break;
 			case SDL_CONTROLLERDEVICEADDED: g_hub.OnDeviceAdded( e.cdevice.which ); break;
 			case SDL_CONTROLLERDEVICEREMOVED: g_hub.OnDeviceRemoved( e.cdevice.which ); break;
-			case SDL_CONTROLLERBUTTONDOWN: g_hub.OnButton( e.cbutton.which ); break;
+			case SDL_CONTROLLERBUTTONDOWN:
+				g_hub.OnButton( e.cbutton.which );
+				// pads drive the Full home page only while Pad Hub is the focused window
+				if ( JoinActive() && ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) ) JoinButton( e.cbutton.which, e.cbutton.button );
+				break;
+			case SDL_CONTROLLERAXISMOTION:
+				if ( e.caxis.axis <= 1 && JoinActive() && ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) )
+				{
+					// left stick acts as a d-pad: one move each time it's pushed past half way
+					static std::map<int, std::pair<int, int>> held;
+					int &last = e.caxis.axis == 0 ? held[ e.caxis.which ].first : held[ e.caxis.which ].second;
+					int dir = e.caxis.value > 16000 ? 1 : e.caxis.value < -16000 ? -1 : 0;
+					if ( dir && dir != last ) JoinButton( e.caxis.which, e.caxis.axis == 0 ? ( dir < 0 ? 13 : 14 ) : ( dir < 0 ? 11 : 12 ) );
+					last = dir;
+				}
+				break;
 			case SDL_TEXTINPUT:
 				if ( g_editPerson >= 0 && g_editText.size() < 40 ) g_editText += e.text.text;
+				else if ( g_addStep == 3 ) TypeChar( e.text.text );
 				break;
 			case SDL_KEYDOWN:
+				if ( e.key.sym == 0x40000044 ) ToggleFullscreen();   // F11
+				else if ( g_addStep == 3 )   // typing a name or search
+				{
+					if ( e.key.sym == 8 ) TypeBackspace();
+					else if ( e.key.sym == 'v' && ( e.key.mod & 0x00C0 ) ) { std::string c = ClipboardText(); for ( char ch : c ) if ( ch >= 32 || ch < 0 ) TypeChar( std::string( 1, ch ) ); }
+					else if ( e.key.sym == 13 || e.key.sym == 0x40000058 ) FinishTyping();
+					else if ( e.key.sym == 27 ) TypeBack();
+				}
+				else if ( e.key.sym == 27 && g_addStep ) CloseAdd();   // Esc closes the add-game picker
+				else if ( e.key.sym == 27 && g_menuGame >= 0 ) g_menuGame = -1;
+				else if ( e.key.sym == 27 && g_coverGame >= 0 ) g_coverGame = -1;
+				else if ( e.key.sym == 27 && g_fullscreen && g_editPerson < 0 ) ToggleFullscreen();   // Esc leaves full screen
 				if ( g_editPerson >= 0 )
 				{
 					if ( e.key.sym == 8 && !g_editText.empty() )   // backspace: one UTF-8 character
@@ -1091,6 +2494,8 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 
 		Uint32 now = SDL_GetTicks();
 		g_hub.Tick( now );
+		Library::Poll();   // Steam lookups that finished in the background
+		if ( g_hub.pads.size() != lastPadCount ) { lastPadCount = g_hub.pads.size(); ApplyAnchor(); }   // resize the row/column
 		if ( g_wantShow ) { g_wantShow = false; ShowHub(); visible = true; }
 		if ( now - lastTip > 2000 ) { lastTip = now; UpdateTrayTip(); }
 		if ( visible && now - lastDraw >= 16 )
@@ -1103,7 +2508,9 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 
 	Log( "Pad Hub quitting" );
 	RemoveTrayIcon();
+	if ( g_hub.Setting( "pads_off_on_exit", "1" ) == "1" ) g_hub.TurnPadsOff();
 	g_hub.Shutdown();
+	Library::Shutdown();
 	for ( auto &kv : g_text ) SDL_DestroyTexture( kv.second.tex );
 	SDL_DestroyRenderer( g_ren );
 	SDL_DestroyWindow( g_window );

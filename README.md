@@ -6,12 +6,46 @@ controller, lobby, profile, score and menu information with any game or tool tha
 - **Window:** shows every connected pad with its picture (Xbox 360, PS4, PS5; other pads use the
   closest picture, faded), its battery, and what the connected games say about it (player, profile, team,
   menu control).
-- **PS4 / PS5:** pick a light bar colour from the swatches or the R/G/B sliders. The colour is
-  remembered per pad (by serial) in `pad-hub.ini`. "Default" hands it back to SDL's player colour.
-- **Xbox 360:** Windows lights the ring quadrant from the pad's XInput slot. The hub reads that slot
-  and shows the same quadrant lit on the picture and on a larger ring badge. No driver swap is needed
-  or done, so the hub can't change which quadrant is lit.
+- **PS4 / PS5:** each card shows the light bar's colour on the picture and by name. Games set it
+  through the hub (`led` command); until one does, the card shows SDL's default colour for the pad's
+  player number. The colour can't be changed from the hub window.
+- **Xbox 360:** Windows lights the ring quadrant from the pad's XInput slot. The hub reads XInput
+  itself and matches each pad to its slot, then shows the same quadrant lit on the picture and on a
+  larger ring badge. (SDL's player index is not the slot: SDL reads Xbox pads through Raw Input and
+  numbers every pad, PS ones included, in the order they were found.) With one Xbox pad the match is
+  instant; with several, press any button on a pad and its card picks up the right quadrant. No driver
+  swap is needed or done, so the hub can't change which quadrant is lit.
 - **Rumble** buzzes a pad so you can tell which one it is. Pressing any button on a pad flashes its card.
+- **Interface** (Settings): **Minimal** shows small pad cards and nothing else; **Pads** shows full pad
+  cards and the **Players** page; **Full** maximises the window, puts the pads in a strip along the
+  anchored edge, and fills the rest with a **game library**. The + tile adds a game's exe or a shortcut
+  (Steam `.url` shortcuts are matched by app id); the hub looks the game up on the Steam store and
+  caches its name, developer, year, description and cover art (`games.json`, `library\`). Click a
+  game to start it. Games are listed alphabetically.
+  Adding a game asks you to pick its name (folder, exe or file details, or type your own) and
+  then its Steam entry (or search for something else, or none). Right-click a game (or press B on
+  it) for **Launch**, **Scrape** (pick the name and Steam entry again), **Change cover art** and
+  **Remove**.
+- **Cover art** comes from three sources, shown side by side to pick from: **Steam** (library
+  capsule and store header), **SteamGridDB** (community grids; needs your own free API key: copy it
+  from steamgriddb.com, then **Paste key** in Settings; it's kept in `pad-hub.ini` on this PC only)
+  and **OpenRetro** (box art from openretro.org, mostly Amiga and other retro systems).
+  `pad-hub.exe --test-covers "name" [key]` logs what each source finds to `pad-hub.log`.
+- **Pads in full screen** (button top right, or F11): each pad shows dimmed with **Press Start to
+  Join**. Start joins, left / right picks who's playing (anyone on the Players page, a new player,
+  or Guest) and A / Cross accepts. The first pad to join drives the library (d-pad or left stick
+  moves, A launches, B opens a game's options); if it leaves (Back / Select) or is unplugged, the
+  next pad that joined takes over. Start on a joined pad picks a different player. Hints bottom
+  right are drawn for the pad in control (Xbox letters, PlayStation shapes). Typing uses an
+  on-screen keyboard (A type, B delete, X space, Y done). Outside full screen it's mouse only.
+- **Players** page: player names stay put and the games sit in one row, alphabetical, that scrolls
+  sideways (mouse wheel over the games, or the arrows at either end).
+- **Settings** page: pin the window to any screen corner, the top, bottom, left or right edge, or leave
+  it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
+  fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.
+  The same page has **Turn all pads off when Pad Hub quits** (on by default): wireless Xbox pads are
+  powered off through XInput, PS4/PS5 pads on Bluetooth are disconnected (which switches them off), and
+  wired pads have their light bars turned off.
 
 ## Running
 
@@ -19,9 +53,10 @@ controller, lobby, profile, score and menu information with any game or tool tha
 the build copies both.
 
 - Closing the window keeps the hub running in the tray. Click the tray icon to open it again, or
-  right-click it for **Start with Windows**, **Keep light bar colours if a game resets them**, and **Quit**.
+  right-click it for **Settings**, **Start with Windows**, **Keep light bar colours if a game resets them**, and **Quit**.
 - Launching the exe again opens the running hub instead of starting a second one.
 - `--background` starts hidden in the tray (this is what Start with Windows uses).
+- `--quit` tells the running hub to quit (turning pads off), e.g. before replacing the exe.
 - `--demo` adds four fake pads; `--snapshot file.png --demo` renders one frame to a PNG and exits.
 - A log is written to `pad-hub.log` next to the exe.
 
@@ -37,9 +72,9 @@ cmake --build build --config Release
 `-A Win32` matches the 32-bit SDL2.dll that the GoldenEye: Source mod ships (copied from
 `PADHUB_SDL2_DLL`). For a 64-bit build, use `-A x64` and point `PADHUB_SDL2_DLL` at a 64-bit SDL2.dll.
 
-## People
+## Players
 
-The **People** page links one person's profile names across games ("Anthony" is Bond in
+The **Players** page links one person's profile names across games ("Anthony" is Bond in
 GoldenEye and ANTHONY in Micro Machines). Click **+ Add person**, type a name, then use **< >**
 in each game's column to pick that person's profile there. A game's column appears once it has
 connected and sent its profile list. Saved in `people.json` next to the exe.
