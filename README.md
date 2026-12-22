@@ -45,7 +45,8 @@ controller, lobby, profile, score and menu information with any game or tool tha
 - **Players** page: players run across the top and games down the side, alphabetical. Click a
   name to rename it, x to remove. The players scroll sideways (mouse wheel over them, or the arrows
   at either end) and the games scroll down.
-- **Settings** opens in its own window (the Settings tab, or the tray menu). **Check for updates**
+- **Settings** opens in its own window (the Settings tab, or the tray menu), sized to fit the screen, in two
+  columns when wide. Changes wait for **Apply**; **Close** without applying discards them. **Check for updates**
   looks for a newer release on GitHub; if there is one, **Download and install** fetches it, swaps
   the files in (settings, games and covers stay) and restarts Pad Hub. Releases are built by
   `.github/workflows/release.yml` when a version tag like `v0.2.0` is pushed.

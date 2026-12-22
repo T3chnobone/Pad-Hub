@@ -338,7 +338,7 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_PSCROLL, HIT_UPDATE, HIT_ADDMENU, HIT_GHGAME, HIT_GHCLOSE, HIT_DISPLAY };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_PSCROLL, HIT_UPDATE, HIT_ADDMENU, HIT_GHGAME, HIT_GHCLOSE, HIT_DISPLAY, HIT_SETAPPLY, HIT_SETCLOSE };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
 static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
@@ -379,6 +379,7 @@ static void ApplyAnchor( bool startup = false );
 static bool g_fullscreen = false;   // big-screen mode: borderless, covers the taskbar
 static void ToggleFullscreen();
 static float DpiScale();
+static HWND HubHwnd();
 static HWND g_dpiHwnd = nullptr;   // while drawing the Settings window: its monitor's scaling
 static void LoadPics( float scale );
 static bool StartupEnabled();
@@ -863,13 +864,52 @@ static HMONITOR PreferredMonitor()
 	return nullptr;
 }
 
+// Changes in the Settings window wait here until Apply (Close throws them away)
+static std::map<std::string, std::string> g_pending;
+
+static std::string Cfg( const std::string &k, const std::string &def = "" )
+{
+	auto it = g_pending.find( k );
+	if ( it != g_pending.end() ) return it->second;
+	if ( k == "startup" ) return StartupEnabled() ? "1" : "0";
+	return g_hub.Setting( k, def );
+}
+
+static void CfgSet( const std::string &k, const std::string &v ) { g_pending[ k ] = v; }
+
+static void ApplyUiMode();
+static void ApplySettings()
+{
+	bool ui = false, anchor = false;
+	for ( auto &kv : g_pending )
+	{
+		if ( kv.first == "startup" ) { SetStartup( kv.second == "1" ); continue; }
+		g_hub.SetSetting( kv.first, kv.second );
+		if ( kv.first == "ui_mode" ) ui = true;
+		if ( kv.first == "anchor" || kv.first.compare( 0, 8, "display_" ) == 0 ) anchor = true;
+		if ( kv.first == "steamgriddb_key" ) Library::SetSteamGridDbKey( kv.second );
+	}
+	g_pending.clear();
+	if ( ui ) { ApplyUiMode(); anchor = true; }
+	if ( anchor )
+	{
+		if ( g_fullscreen ) ToggleFullscreen();   // leave full screen to move, then re-anchor
+		ApplyAnchor();
+	}
+}
+
 static std::string g_sgdbNote;
 static void DrawSettings( int winW, int winH )
 {
-	int viewH = winH - kHeaderH;
+	const int footH = 64;
+	int viewH = winH - kHeaderH - footH;
 	SDL_Rect clip = { 0, kHeaderH, winW, viewH };
 	SDL_RenderSetClipRect( g_ren, &clip );
-	int x = 32, y = kHeaderH + 24 - g_scroll, w = winW - 64;
+	// wide windows get two columns
+	bool twoCol = winW >= 1000;
+	int colGap = 48, x = 32, top = kHeaderH + 24 - g_scroll, y = top, w = twoCol ? ( winW - 64 - colGap ) / 2 : winW - 64;
+	int leftBottom = 0;
+	int uiMode = Cfg( "ui_mode", "pads" ) == "minimal" ? UI_MINIMAL : Cfg( "ui_mode", "pads" ) == "full" ? UI_FULL : UI_PADS;
 
 	UIText( "Interface", x, y, 19, true, kText );
 	y += 32;
@@ -879,12 +919,12 @@ static void DrawSettings( int winW, int winH )
 		for ( int i = 0; i < 3; ++i )
 		{
 			SDL_Rect r = { x + i * 120, y, 112, 34 };
-			bool sel = g_uiMode == i;
+			bool sel = uiMode == i;
 			FillRound( r.x, r.y, r.w, r.h, 10, sel ? Rgba( 44, 86, 58 ) : ( Hover( r ) ? kCardHi : kCard ) );
 			UIText( modes[ i ], r.x + r.w / 2, r.y + 8, 15, sel, sel ? kText : kMuted, 1 );
 			g_hits.push_back( { r, HIT_UIMODE, "", i } );
 		}
-		UIText( what[ g_uiMode ], x, y + 44, 15, false, kMuted, 0, w );
+		UIText( what[ uiMode ], x, y + 44, 15, false, kMuted, 0, w );
 	}
 	y += 80;
 
@@ -894,7 +934,7 @@ static void DrawSettings( int winW, int winH )
 	UIText( "At the top or bottom the pads sit in one row; at a side,", x, y + 20, 15, false, kMuted, 0, w );
 	UIText( "one column. A corner uses whichever fits bigger.", x, y + 40, 15, false, kMuted, 0, w );
 	y += 72;
-	std::string cur = g_hub.Setting( "anchor", "none" );
+	std::string cur = Cfg( "anchor", "none" );
 	int curIdx = kAnchorNone;
 	for ( int i = 0; i < 9; ++i ) if ( cur == kAnchors[ i ].key ) curIdx = i;
 	const int cellW = 112, cellH = 72, gap = 8;
@@ -926,7 +966,7 @@ static void DrawSettings( int winW, int winH )
 			y += 32;
 			UIText( "With " + std::to_string( mons.size() ) + " displays connected, Pad Hub goes on the one you pick (a separate choice is kept for 2 and for 3 displays).", x, y, 15, false, kMuted, 0, w );
 			y += 30;
-			std::string want = g_hub.Setting( DisplayKey( mons.size() ) );
+			std::string want = Cfg( DisplayKey( mons.size() ) );
 			RECT all = mons[ 0 ].r;
 			for ( auto &m : mons ) { all.left = std::min( all.left, m.r.left ); all.top = std::min( all.top, m.r.top ); all.right = std::max( all.right, m.r.right ); all.bottom = std::max( all.bottom, m.r.bottom ); }
 			float sc = std::min( 420.0f / std::max< LONG >( 1, all.right - all.left ), 130.0f / std::max< LONG >( 1, all.bottom - all.top ) );
@@ -951,17 +991,18 @@ static void DrawSettings( int winW, int winH )
 		}
 	}
 
+	if ( twoCol ) { leftBottom = y; x += w + colGap; y = top; }   // second column
 	UIText( "Controllers", x, y, 19, true, kText );
 	y += 36;
-	DrawToggle( x, y, w, g_hub.Setting( "pads_off_on_exit", "1" ) == "1", "Turn all pads off when Pad Hub quits", 0 );
+	DrawToggle( x, y, w, Cfg( "pads_off_on_exit", "1" ) == "1", "Turn all pads off when Pad Hub quits", 0 );
 	y += 34;
 	UIText( "Wireless Xbox pads power off, and PS4 / PS5 pads on", x + 54, y, 14, false, kMuted, 0, w - 54 );
 	UIText( "Bluetooth are disconnected, which switches them off.", x + 54, y + 19, 14, false, kMuted, 0, w - 54 );
 	UIText( "Wired pads can't power off; their light bars go dark.", x + 54, y + 38, 14, false, kMuted, 0, w - 54 );
 	y += 68;
-	DrawToggle( x, y, w, g_hub.Setting( "keep_led", "1" ) == "1", "Keep light bar colours if a game resets them", 1 );
+	DrawToggle( x, y, w, Cfg( "keep_led", "1" ) == "1", "Keep light bar colours if a game resets them", 1 );
 	y += 42;
-	DrawToggle( x, y, w, StartupEnabled(), "Start with Windows", 2 );
+	DrawToggle( x, y, w, Cfg( "startup" ) == "1", "Start with Windows", 2 );
 	y += 42;
 
 	y += 10;
@@ -971,7 +1012,7 @@ static void DrawSettings( int winW, int winH )
 	UIText( "SteamGridDB also finds each game's year and cover when you add it. It needs your own free API key: sign in there, copy the key, then paste it here.", x, y + 20, 15, false, kMuted, 0, w );
 	y += 52;
 	{
-		std::string key = g_hub.Setting( "steamgriddb_key" );
+		std::string key = Cfg( "steamgriddb_key" );
 		std::string state = key.empty() ? "SteamGridDB key: not set" : "SteamGridDB key: set (ends in " + key.substr( key.size() - std::min<size_t>( 4, key.size() ) ) + ")";
 		UIText( state, x, y + 6, 15, true, key.empty() ? kMuted : kText, 0, 300 );
 		int bx = x + 300;
@@ -1026,10 +1067,24 @@ static void DrawSettings( int winW, int winH )
 		y += 30;
 	}
 
-	g_contentH = y + g_scroll - kHeaderH + 16;
+	g_contentH = std::max( y, leftBottom ) + g_scroll - kHeaderH + 16;
 	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
-	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
+	int footY = winH - footH;
+	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), [ footY ]( const Hit &h ) { return h.r.y + h.r.h < kHeaderH || h.r.y > footY; } ), g_hits.end() );
 	SDL_RenderSetClipRect( g_ren, nullptr );
+
+	// Apply and Close stay at the bottom
+	Fill( 0, footY, winW, footH, Rgba( 24, 27, 35 ) );
+	Fill( 0, footY, winW, 1, Rgba( 44, 48, 60 ) );
+	bool changed = !g_pending.empty();
+	SDL_Rect close = { winW - 32 - 100, footY + 16, 100, 32 }, apply = { close.x - 12 - 100, footY + 16, 100, 32 };
+	FillRound( apply.x, apply.y, apply.w, apply.h, 16, changed ? ( Hover( apply ) ? Rgba( 70, 170, 100 ) : kAccent ) : Rgba( 44, 48, 60 ) );
+	UIText( "Apply", apply.x + apply.w / 2, apply.y + 7, 15, true, changed ? Rgba( 10, 30, 14 ) : kMuted, 1 );
+	FillRound( close.x, close.y, close.w, close.h, 16, Hover( close ) ? kCardHi : Rgba( 44, 48, 60 ) );
+	UIText( "Close", close.x + close.w / 2, close.y + 7, 15, true, kText, 1 );
+	g_hits.push_back( { apply, HIT_SETAPPLY, "", 0 } );
+	g_hits.push_back( { close, HIT_SETCLOSE, "", 0 } );
+	if ( changed ) UIText( "You have changes. Apply saves them; Close without applying throws them away.", 32, footY + 23, 13, false, kMuted, 0, std::max( 0, apply.x - 48 ) );
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,12 +1115,20 @@ static void OpenSettings()
 		return;
 	}
 	float dpi = DpiScale();
-	g_set.win = SDL_CreateWindow( "Pad Hub Settings", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ( int )( 640 * dpi ), ( int )( 820 * dpi ), SDL_WINDOW_RESIZABLE );
+	// sized to fit the screen Pad Hub is on (with room for the title bar), centred on it
+	MONITORINFO mi = {};
+	mi.cbSize = sizeof( mi );
+	RECT work = { 0, 0, 1920, 1040 };
+	if ( GetMonitorInfoW( MonitorFromWindow( HubHwnd(), MONITOR_DEFAULTTOPRIMARY ), &mi ) ) work = mi.rcWork;
+	int ww = work.right - work.left, wh = work.bottom - work.top;
+	int sw = std::min( ( int )( 1160 * dpi ), ww * 9 / 10 ), sh = std::min( ( int )( 880 * dpi ), wh * 85 / 100 );
+	int sx = work.left + ( ww - sw ) / 2, sy = work.top + std::max( ( int )( 40 * dpi ), ( wh - sh ) / 2 );
+	g_set.win = SDL_CreateWindow( "Pad Hub Settings", sx, sy, sw, sh, SDL_WINDOW_RESIZABLE );
 	if ( !g_set.win ) { Log( "Settings window failed: %s", SDL_GetError() ); return; }
 	g_set.ren = SDL_CreateRenderer( g_set.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC );
 	if ( !g_set.ren ) g_set.ren = SDL_CreateRenderer( g_set.win, -1, 0 );
 	if ( !g_set.ren ) { SDL_DestroyWindow( g_set.win ); g_set.win = nullptr; return; }
-	SDL_SetWindowMinimumSize( g_set.win, ( int )( 480 * dpi ), ( int )( 360 * dpi ) );
+	SDL_SetWindowMinimumSize( g_set.win, std::min( sw, ( int )( 480 * dpi ) ), std::min( sh, ( int )( 360 * dpi ) ) );
 	g_set.hwnd = FindWindowW( L"SDL_app", L"Pad Hub Settings" );
 	g_set.scroll = 0;
 	g_set.headerH = 0;
@@ -1076,6 +1139,8 @@ static void OpenSettings()
 static void CloseSettings()
 {
 	if ( !g_set.win ) return;
+	g_pending.clear();   // closed without Apply
+	g_sgdbNote.clear();
 	for ( auto &kv : g_set.text ) if ( kv.second.tex ) SDL_DestroyTexture( kv.second.tex );
 	g_set.text.clear();
 	g_set.hits.clear();
@@ -2204,23 +2269,18 @@ static void OnMouseDown( int mx, int my )
 		case HIT_TAB:
 			if ( h.arg == 2 ) { OpenSettings(); return; }   // Settings has its own window
 			g_tab = h.arg; g_scroll = 0; return;
-		case HIT_DISPLAY:
-			g_hub.SetSetting( DisplayKey( ( size_t )h.arg ), h.pad );
-			if ( g_fullscreen ) ToggleFullscreen();   // leave full screen to move, then re-anchor
-			ApplyAnchor();
-			return;
+		case HIT_DISPLAY: CfgSet( DisplayKey( ( size_t )h.arg ), h.pad ); return;
+		case HIT_SETAPPLY: ApplySettings(); return;
+		case HIT_SETCLOSE: CloseSettings(); return;
 		case HIT_UPDATE: if ( h.arg == 0 ) Update::Check(); else Update::Install(); return;
 		case HIT_PSCROLL: g_peopleScrollX = std::clamp( g_peopleScrollX + h.arg * 252, 0, g_peopleScrollMax ); return;
 		case HIT_ANCHOR:
-			g_hub.SetSetting( "anchor", kAnchors[ h.arg ].key );
-			ApplyAnchor();
+			CfgSet( "anchor", kAnchors[ h.arg ].key );
 			return;
 		case HIT_UIMODE:
 		{
 			static const char *keys[ 3 ] = { "minimal", "pads", "full" };
-			g_hub.SetSetting( "ui_mode", keys[ h.arg ] );
-			ApplyUiMode();
-			ApplyAnchor();
+			CfgSet( "ui_mode", keys[ h.arg ] );
 			return;
 		}
 		case HIT_GADD: g_addMenu = true; return;
@@ -2276,18 +2336,18 @@ static void OnMouseDown( int mx, int my )
 			{
 				std::string k = ClipboardText(), key;
 				for ( char c : k ) if ( isalnum( ( unsigned char )c ) ) key += c;
-				if ( key.size() >= 16 && key.size() <= 128 ) { g_hub.SetSetting( "steamgriddb_key", key ); Library::SetSteamGridDbKey( key ); g_sgdbNote = "Key saved."; }
+				if ( key.size() >= 16 && key.size() <= 128 ) { CfgSet( "steamgriddb_key", key ); g_sgdbNote = "Key pasted. Press Apply to save it."; }
 				else g_sgdbNote = "The clipboard doesn't hold an API key. Copy it from SteamGridDB first.";
 			}
-			else if ( h.arg == 1 ) { g_hub.SetSetting( "steamgriddb_key", "" ); Library::SetSteamGridDbKey( "" ); g_sgdbNote = "Key removed."; }
+			else if ( h.arg == 1 ) { CfgSet( "steamgriddb_key", "" ); g_sgdbNote = "Key removed. Press Apply to save that."; }
 			else ShellExecuteW( nullptr, L"open", L"https://www.steamgriddb.com/profile/preferences/api", nullptr, nullptr, SW_SHOWNORMAL );
 			return;
 		case HIT_GLAUNCH: Library::Launch( h.arg ); return;
 		case HIT_GDEL: Library::Remove( h.arg ); return;
 		case HIT_TOGGLE:
-			if ( h.arg == 0 ) g_hub.SetSetting( "pads_off_on_exit", g_hub.Setting( "pads_off_on_exit", "1" ) == "1" ? "0" : "1" );
-			else if ( h.arg == 1 ) g_hub.SetSetting( "keep_led", g_hub.Setting( "keep_led", "1" ) == "1" ? "0" : "1" );
-			else SetStartup( !StartupEnabled() );
+			if ( h.arg == 0 ) CfgSet( "pads_off_on_exit", Cfg( "pads_off_on_exit", "1" ) == "1" ? "0" : "1" );
+			else if ( h.arg == 1 ) CfgSet( "keep_led", Cfg( "keep_led", "1" ) == "1" ? "0" : "1" );
+			else CfgSet( "startup", Cfg( "startup" ) == "1" ? "0" : "1" );
 			return;
 		case HIT_PADD:
 			g_hub.AddPerson( "Player " + std::to_string( g_hub.people.size() + 1 ) );
