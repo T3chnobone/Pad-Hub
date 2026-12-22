@@ -1,11 +1,16 @@
 # Builds Pad Hub for Windows and publishes it as a GitHub release when a version tag
-# (like v0.2.0) is pushed. Pad Hub's "Check for updates" (Settings) downloads the
+# (like v0.2.0) is pushed, or a release is published on github.com. Pad Hub's "Check for updates" (Settings) downloads the
 # pad-hub-win32.zip from the latest release.
 name: Release
 
 on:
   push:
     tags: ['v*']
+  release:
+    types: [published]   # a release made on github.com (its tag is the version)
+
+concurrency:
+  group: release-${{ github.ref_name }}
 
 permissions:
   contents: write
