@@ -18,26 +18,30 @@ controller, lobby, profile, score and menu information with any game or tool tha
 - **Rumble** buzzes a pad so you can tell which one it is. Pressing any button on a pad flashes its card.
 - **Interface** (Settings): **Minimal** shows small pad cards and nothing else; **Pads** shows full pad
   cards and the **Players** page; **Full** maximises the window, puts the pads in a strip along the
-  anchored edge, and fills the rest with a **game library**. The + tile adds a game's exe or a shortcut
-  (Steam `.url` shortcuts are matched by app id); the hub looks the game up on the Steam store and
-  caches its name, developer, year, description and cover art (`games.json`, `library\`). Click a
-  game to start it. Games are listed alphabetically.
-  Adding a game asks you to pick its name (folder, exe or file details, or type your own) and
-  then its Steam entry (or search for something else, or none). Right-click a game (or press B on
-  it) for **Launch**, **Scrape** (pick the name and Steam entry again), **Change cover art** and
-  **Remove**.
-- **Cover art** comes from three sources, shown side by side to pick from: **Steam** (library
-  capsule and store header), **SteamGridDB** (community grids; needs your own free API key: copy it
+  anchored edge, and fills the rest with a **game library** (alphabetical). **+ Add game** (beside the
+  heading) offers **Browse...** for an exe or shortcut on this PC, or **Compatible Pad Hub games via
+  GitHub**: repositories on github.com/T3chnobone with a Windows release zip (ones tagged with the
+  topic `pad-hub` are listed first as ready). Installing unpacks the latest release into `games\<repo>\`
+  next to Pad Hub and adds its exe (a `padhub.json` in the zip, `{"exe": "bin/game.exe", "name": "..."}`,
+  picks the exe; otherwise the biggest exe is used).
+  Adding a game asks you to pick its name (folder, exe or file details, or type your own), then
+  which **SteamGridDB** game it is (or search for something else, or none); that fills in its year
+  and cover. Without a SteamGridDB key the second step is skipped. Steam isn't used. Right-click a
+  game (or press B on it) for **Launch**, **Scrape** (pick the name and game again), **Change cover
+  art**, **Launch options** (like Steam's: text is passed to the game, and `%command%` stands for the
+  game, e.g. `start /high %command% -windowed`) and **Remove**.
+- **Cover art** comes from **SteamGridDB** (community grids; needs your own free API key: copy it
   from steamgriddb.com, then **Paste key** in Settings; it's kept in `pad-hub.ini` on this PC only)
-  and **OpenRetro** (box art from openretro.org, mostly Amiga and other retro systems).
-  `pad-hub.exe --test-covers "name" [key]` logs what each source finds to `pad-hub.log`.
+  and **OpenRetro** (box art from openretro.org, mostly Amiga and other retro systems), shown side
+  by side to pick from. `pad-hub.exe --test-covers "name" [key]` logs what each source finds.
 - **Pads in full screen** (button top right, or F11): each pad shows dimmed with **Press Start to
   Join**. Start joins, left / right picks who's playing (anyone on the Players page, a new player,
   or Guest) and A / Cross accepts. The first pad to join drives the library (d-pad or left stick
   moves, A launches, B opens a game's options); if it leaves (Back / Select) or is unplugged, the
   next pad that joined takes over. Start on a joined pad picks a different player. Hints bottom
   right are drawn for the pad in control (Xbox letters, PlayStation shapes). Typing uses an
-  on-screen keyboard (A type, B delete, X space, Y done). Outside full screen it's mouse only.
+  on-screen keyboard (A type, B delete, X space, Y done; the arrow keys and Enter work too). Outside
+  full screen it's mouse only.
 - **Players** page: players run across the top and games down the side, alphabetical. Click a
   name to rename it, x to remove. The players scroll sideways (mouse wheel over them, or the arrows
   at either end) and the games scroll down.
@@ -45,6 +49,8 @@ controller, lobby, profile, score and menu information with any game or tool tha
   looks for a newer release on GitHub; if there is one, **Download and install** fetches it, swaps
   the files in (settings, games and covers stay) and restarts Pad Hub. Releases are built by
   `.github/workflows/release.yml` when a version tag like `v0.2.0` is pushed.
+- **Display** (Settings, with 2 or 3 displays): pick the display Pad Hub goes on; a separate choice
+  is kept for 2 and for 3 displays, and it moves when a display is plugged in or out.
 - **Settings**: pin the window to any screen corner, the top, bottom, left or right edge, or leave
   it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
   fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.

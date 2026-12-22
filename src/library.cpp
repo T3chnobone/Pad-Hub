@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <deque>
 #include <algorithm>
+#include <time.h>
 #include "library.h"
 #include "json.h"
 #include "log.h"
@@ -109,12 +110,12 @@ static std::wstring UrlEncode( const std::string &s )
 }
 
 // ---------------------------------------------------------------------------
-// Steam lookup (background thread): store search for a name, then app details.
-// Uses the Steam store's public JSON endpoints.
+// Lookups (background thread): SteamGridDB search for a name, then the picked game's
+// details and cover; cover art candidates from SteamGridDB and OpenRetro.
 // ---------------------------------------------------------------------------
 enum JobKind { JOB_DETAILS, JOB_SEARCH, JOB_COVERS, JOB_USECOVER };
-struct Job { std::string path, name; int appid = 0; JobKind kind = JOB_DETAILS; std::string url; bool portrait = true; int gen = 0; };
-struct Result { std::string path, name, developer, year, about, image; int appid = 0; bool cover = false; bool coverOnly = false; };
+struct Job { std::string path, name; int sgdb = 0; JobKind kind = JOB_DETAILS; std::string url; bool portrait = true; int gen = 0; int appid = 0; };
+struct Result { std::string path, name, developer, year, about, image; int sgdb = 0; bool cover = false; bool coverOnly = false; };
 
 static std::mutex s_lock;
 static std::condition_variable s_wake;
@@ -141,74 +142,87 @@ static std::string StripHtml( const std::string &in )
 	return o;
 }
 
+// SteamGridDB (needs the user's own free API key, from Settings)
+static std::string SgdbKey()
+{
+	std::lock_guard<std::mutex> l( s_lock );
+	return s_sgdbKey;
+}
+
+static bool SgdbGet( const std::wstring &path, Json &out, DWORD *status = nullptr )
+{
+	std::string key = SgdbKey(), body;
+	DWORD st = 0;
+	if ( status ) *status = 0;
+	if ( key.empty() ) return false;
+	bool got = HttpGet( L"https://www.steamgriddb.com/api/v2" + path, body, L"Authorization: Bearer " + Wide( key ) + L"\r\n", &st );
+	if ( status ) *status = st;
+	bool ok = false;
+	if ( got ) out = Json::parse( body, &ok );
+	return got && ok && out.get( "data" );
+}
+
+static std::string YearOf( const Json &game )
+{
+	double t = game.num( "release_date" );
+	if ( t <= 0 ) return "";
+	time_t tt = ( time_t )t;
+	struct tm tmv;
+	if ( gmtime_s( &tmv, &tt ) ) return "";
+	return std::to_string( tmv.tm_year + 1900 );
+}
+
+static const wchar_t *kGridQuery = L"?dimensions=600x900,342x482,660x930&mimes=image/png,image/jpeg&nsfw=false&humor=false";
+
+// Details for a game the user picked: its name, year and a cover (the top portrait grid)
 static void Lookup( const Job &job, Result &r )
 {
 	r.path = job.path;
-	int appid = job.appid;
-	std::string body;
-	bool ok = false;
-	if ( !appid ) return;   // the user chose no Steam entry
-	r.appid = appid;
-	std::wstring id = std::to_wstring( appid );
-	if ( HttpGet( L"https://store.steampowered.com/api/appdetails?l=english&appids=" + id, body ) )
+	int id = job.sgdb;
+	Json j;
+	if ( !id && job.appid && SgdbGet( L"/games/steam/" + std::to_wstring( job.appid ), j ) ) id = ( int )j.get( "data" )->num( "id" );
+	if ( !id ) return;   // no entry picked (or no key)
+	r.sgdb = id;
+	if ( SgdbGet( L"/games/id/" + std::to_wstring( id ), j ) )
 	{
-		Json j = Json::parse( body, &ok );
-		const Json *app = ok ? j.get( std::to_string( appid ).c_str() ) : nullptr;
-		const Json *data = app ? app->get( "data" ) : nullptr;
-		if ( data )
+		const Json *d = j.get( "data" );
+		r.name = d->str( "name" );
+		r.year = YearOf( *d );
+	}
+	if ( SgdbGet( L"/grids/game/" + std::to_wstring( id ) + kGridQuery, j ) )
+	{
+		const Json *d = j.get( "data" );
+		std::string url = d->a.empty() ? "" : d->a[ 0 ].str( "url" ), img;
+		if ( !url.empty() && HttpGet( Wide( url ), img ) )
 		{
-			r.name = StripHtml( data->str( "name" ) );
-			if ( const Json *devs = data->get( "developers" ) ) if ( !devs->a.empty() ) r.developer = devs->a[ 0 ].s;
-			if ( const Json *rel = data->get( "release_date" ) )
-			{
-				std::string d = rel->str( "date" );
-				if ( d.size() >= 4 ) r.year = d.substr( d.size() - 4 );
-			}
-			r.about = StripHtml( data->str( "short_description" ) );
-			// Cover art: the portrait library capsule (600x900) Steam shows in its own library,
-			// else the store's landscape header image.
 			std::wstring dir = ExeFolder() + L"library\\";
 			CreateDirectoryW( dir.c_str(), nullptr );
-			const wchar_t *covers[] = {
-				L"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%d/library_600x900.jpg",
-				L"https://cdn.akamai.steamstatic.com/steam/apps/%d/library_600x900.jpg",
-			};
-			std::string jpg;
-			for ( const wchar_t *c : covers )
-			{
-				wchar_t url[ 256 ];
-				swprintf( url, 256, c, appid );
-				if ( HttpGet( url, jpg ) ) { r.cover = true; break; }
-			}
-			std::string img = data->str( "header_image" );
-			if ( !r.cover && ( img.empty() || !HttpGet( Wide( img ), jpg ) ) ) jpg.clear();
-			if ( !jpg.empty() )
-			{
-				std::wstring file = dir + L"steam_" + id + ( r.cover ? L"_cover.jpg" : L"_header.jpg" );
-				FILE *f = _wfopen( file.c_str(), L"wb" );
-				if ( f ) { fwrite( jpg.data(), 1, jpg.size(), f ); fclose( f ); r.image = Utf8( file ); }
-			}
+			std::string ext = url.substr( url.find_last_of( '.' ) );
+			if ( ext != ".png" && ext != ".jpg" && ext != ".jpeg" ) ext = ".jpg";
+			std::wstring file = dir + L"sgdb_" + std::to_wstring( id ) + Wide( ext );
+			FILE *f = _wfopen( file.c_str(), L"wb" );
+			if ( f ) { fwrite( img.data(), 1, img.size(), f ); fclose( f ); r.image = Utf8( file ); r.cover = true; }
 		}
 	}
-	Log( "Steam: \"%s\" is app %d (%s)", job.name.c_str(), appid, r.name.c_str() );
+	Log( "SteamGridDB: \"%s\" is game %d (%s %s)", job.name.c_str(), id, r.name.c_str(), r.year.c_str() );
 }
 
-static void SearchSteam( const std::string &term, std::vector<std::pair<int, std::string>> &hits )
+// Games on SteamGridDB matching a name: (id, "Name (year)")
+static void SearchGames( const std::string &term, std::vector<std::pair<int, std::string>> &hits )
 {
-	std::string body;
-	bool ok = false;
-	if ( !HttpGet( L"https://store.steampowered.com/api/storesearch/?l=english&cc=GB&term=" + UrlEncode( term ), body ) ) return;
-	Json j = Json::parse( body, &ok );
-	if ( const Json *items = ok ? j.get( "items" ) : nullptr )
-		for ( auto &it : items->a )
-			if ( hits.size() < 8 ) hits.push_back( { ( int )it.num( "id" ), StripHtml( it.str( "name" ) ) } );
+	Json j;
+	if ( !SgdbGet( L"/search/autocomplete/" + UrlEncode( term ), j ) ) return;
+	for ( auto &g : j.get( "data" )->a )
+	{
+		if ( hits.size() >= 8 ) break;
+		std::string y = YearOf( g );
+		hits.push_back( { ( int )g.num( "id" ), g.str( "name" ) + ( y.empty() ? "" : " (" + y + ")" ) } );
+	}
 }
 
 // ---------------------------------------------------------------------------
 // Cover art from several sources. Candidates are downloaded as small previews to
 // library\pick_<gen>_<n>.<ext>; the one picked is downloaded full size.
-//   Steam:       the library capsule (600x900) and the store header, by app id
-//                (or the first store search hit for the name).
 //   SteamGridDB: portrait grids; needs the user's own free API key (Settings).
 //   OpenRetro:   box art from openretro.org's game database (mostly Amiga and
 //                other retro systems); its pages are HTML, so this reads them.
@@ -269,34 +283,7 @@ static void CoverNote( int gen, const std::string &note )
 	if ( gen == s_coverGen ) s_coverNotes.push_back( note );
 }
 
-static void CoversFromSteam( int gen, int appid, const std::string &term )
-{
-	std::string label = term;
-	if ( !appid )
-	{
-		std::vector<std::pair<int, std::string>> hits;
-		SearchSteam( term, hits );
-		auto squash = []( const std::string &n ) { std::string o; for ( char c : n ) if ( isalnum( ( unsigned char )c ) ) o += ( char )tolower( ( unsigned char )c ); return o; };
-		for ( auto &h : hits ) if ( squash( h.second ) == squash( term ) ) { appid = h.first; label = h.second; break; }
-		if ( !appid ) { CoverNote( gen, "Steam: no game called exactly \"" + term + "\" (use Scrape to pick its Steam entry)" ); return; }
-	}
-	char url[ 256 ];
-	int found = 0;
-	const char *covers[] = {
-		"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%d/library_600x900.jpg",
-		"https://cdn.akamai.steamstatic.com/steam/apps/%d/library_600x900.jpg",
-	};
-	for ( const char *c : covers )
-	{
-		snprintf( url, sizeof( url ), c, appid );
-		if ( AddPick( gen, { "Steam", label, "", url, true }, url ) ) { ++found; break; }
-	}
-	snprintf( url, sizeof( url ), "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%d/header.jpg", appid );
-	if ( AddPick( gen, { "Steam", label, "", url, false }, url ) ) ++found;
-	if ( !found ) CoverNote( gen, "Steam: no art for \"" + label + "\"" );
-}
-
-static void CoversFromSteamGridDb( int gen, int appid, const std::string &term )
+static void CoversFromSteamGridDb( int gen, int sgdb, int appid, const std::string &term )
 {
 	std::string key;
 	{
@@ -311,8 +298,10 @@ static void CoversFromSteamGridDb( int gen, int appid, const std::string &term )
 	DWORD status = 0;
 	bool ok = false;
 	Json grids;
-	// by Steam app id first, else the best name match
-	if ( appid && HttpGet( api + L"/grids/steam/" + std::to_wstring( appid ) + query, body, auth, &status ) )
+	// the game's own entry if known, then its Steam shortcut's id, else the best name match
+	if ( sgdb && HttpGet( api + L"/grids/game/" + std::to_wstring( sgdb ) + query, body, auth, &status ) )
+		grids = Json::parse( body, &ok );
+	else if ( appid && HttpGet( api + L"/grids/steam/" + std::to_wstring( appid ) + query, body, auth, &status ) )
 		grids = Json::parse( body, &ok );
 	if ( status == 401 || status == 403 ) { CoverNote( gen, "SteamGridDB didn't accept the API key (check it in Settings)" ); return; }
 	const Json *data = ok ? grids.get( "data" ) : nullptr;
@@ -425,8 +414,7 @@ static void CoversFromOpenRetro( int gen, const std::string &term )
 
 static void FindCoversJob( const Job &job )
 {
-	CoversFromSteam( job.gen, job.appid, job.name );
-	CoversFromSteamGridDb( job.gen, job.appid, job.name );
+	CoversFromSteamGridDb( job.gen, job.sgdb, job.appid, job.name );
 	CoversFromOpenRetro( job.gen, job.name );
 	std::lock_guard<std::mutex> l( s_lock );
 	if ( job.gen == s_coverGen ) s_coversDone = true;
@@ -472,7 +460,7 @@ static void WorkerMain()
 		if ( job.kind == JOB_SEARCH )
 		{
 			std::vector<std::pair<int, std::string>> hits;
-			SearchSteam( job.name, hits );
+			SearchGames( job.name, hits );
 			std::lock_guard<std::mutex> l( s_lock );
 			if ( job.name == s_searchTerm ) { s_searchHits = hits; s_searchDone = true; }
 			continue;
@@ -516,6 +504,7 @@ void Library::FindCovers( int i, const std::string &term )
 	job.kind = JOB_COVERS;
 	job.path = s_games[ i ].path;
 	job.name = term;
+	job.sgdb = s_games[ i ].sgdb;
 	job.appid = s_games[ i ].appid;
 	{
 		std::lock_guard<std::mutex> l( s_lock );
@@ -647,17 +636,18 @@ std::vector<std::string> Library::NameOptions( const std::wstring &path, int *st
 }
 
 static void SortGames();
-void Library::Add( const std::wstring &path, const std::string &name, int appid )
+void Library::Add( const std::wstring &path, const std::string &name, int sgdb, int steamAppId )
 {
 	LibGame g;
 	g.path = Utf8( path );
 	g.name = name;
-	g.appid = appid;
-	g.looked = appid == 0;
+	g.sgdb = sgdb;
+	g.appid = steamAppId;
+	g.looked = !sgdb && !steamAppId;
 	s_games.push_back( g );
 	SortGames();
 	Save();
-	if ( appid ) Queue( { g.path, g.name, appid } );
+	if ( !g.looked ) { Job job; job.path = g.path; job.name = g.name; job.sgdb = sgdb; job.appid = steamAppId; Queue( job ); }
 }
 
 // ---------------------------------------------------------------------------
@@ -686,13 +676,13 @@ void Library::Load()
 		for ( auto &gj : list->a )
 		{
 			LibGame g;
-			g.name = gj.str( "name" ); g.path = gj.str( "path" ); g.appid = ( int )gj.num( "appid" );
+			g.name = gj.str( "name" ); g.path = gj.str( "path" ); g.appid = ( int )gj.num( "appid" ); g.sgdb = ( int )gj.num( "sgdb" ); g.args = gj.str( "args" );
 			g.developer = gj.str( "developer" ); g.year = gj.str( "year" ); g.about = gj.str( "about" ); g.image = gj.str( "image" );
 			g.looked = gj.num( "looked" ) != 0;
 			g.cover = gj.num( "cover" ) != 0;
 			if ( g.path.empty() ) continue;
 			s_games.push_back( g );
-			if ( !g.looked && g.appid ) Queue( { g.path, g.name, g.appid } );   // retry details that never arrived
+			if ( !g.looked && ( g.sgdb || g.appid ) ) { Job job; job.path = g.path; job.name = g.name; job.sgdb = g.sgdb; job.appid = g.appid; Queue( job ); }   // retry details that never arrived
 		}
 	SortGames();
 }
@@ -703,7 +693,7 @@ void Library::Save()
 	for ( auto &g : s_games )
 	{
 		Json gj = Json::object();
-		gj.set( "name", g.name ); gj.set( "path", g.path ); gj.set( "appid", g.appid );
+		gj.set( "name", g.name ); gj.set( "path", g.path ); gj.set( "appid", g.appid ); gj.set( "sgdb", g.sgdb ); gj.set( "args", g.args );
 		gj.set( "developer", g.developer ); gj.set( "year", g.year ); gj.set( "about", g.about ); gj.set( "image", g.image );
 		gj.set( "looked", g.looked ? 1 : 0 );
 		gj.set( "cover", g.cover ? 1 : 0 );
@@ -718,18 +708,26 @@ void Library::Save()
 	fclose( f );
 }
 
-void Library::Update( int i, const std::string &name, int appid )
+void Library::Update( int i, const std::string &name, int sgdb )
 {
 	if ( i < 0 || i >= ( int )s_games.size() ) return;
 	LibGame &g = s_games[ i ];
 	g.name = name;
-	g.appid = appid;
-	g.developer.clear(); g.year.clear(); g.about.clear(); g.image.clear(); g.cover = false;
-	g.looked = appid == 0;
-	Job job = { g.path, g.name, appid };
+	g.sgdb = sgdb;
+	g.developer.clear(); g.year.clear(); g.about.clear();
+	g.looked = sgdb == 0;
+	Job job;
+	job.path = g.path; job.name = g.name; job.sgdb = sgdb;
 	SortGames();
 	Save();
-	if ( appid ) Queue( job );
+	if ( sgdb ) Queue( job );   // the old cover stays until a new one arrives
+}
+
+void Library::SetArgs( int i, const std::string &args )
+{
+	if ( i < 0 || i >= ( int )s_games.size() ) return;
+	s_games[ i ].args = args;
+	Save();
 }
 
 void Library::Remove( int i )
@@ -739,13 +737,24 @@ void Library::Remove( int i )
 	Save();
 }
 
+// Launch options work like Steam's: plain options are passed to the game; with %command%
+// the whole line runs and %command% becomes the game (e.g. "start /high %command% -windowed").
 void Library::Launch( int i )
 {
 	if ( i < 0 || i >= ( int )s_games.size() ) return;
-	std::wstring path = Wide( s_games[ i ].path );
+	const LibGame &g = s_games[ i ];
+	std::wstring path = Wide( g.path ), args = Wide( g.args );
 	std::wstring dir = path.substr( 0, path.find_last_of( L"\\/" ) );
-	HINSTANCE r = ShellExecuteW( nullptr, L"open", path.c_str(), nullptr, dir.c_str(), SW_SHOWNORMAL );
-	Log( "Launch %s: %s", s_games[ i ].name.c_str(), ( INT_PTR )r > 32 ? "ok" : "failed" );
+	HINSTANCE r;
+	size_t at = args.find( L"%command%" );
+	if ( at != std::wstring::npos )
+	{
+		std::wstring line = args;
+		line.replace( at, 9, L"\"" + path + L"\"" );
+		r = ShellExecuteW( nullptr, L"open", L"cmd.exe", ( L"/c \"" + line + L"\"" ).c_str(), dir.c_str(), SW_HIDE );
+	}
+	else r = ShellExecuteW( nullptr, L"open", path.c_str(), args.empty() ? nullptr : args.c_str(), dir.c_str(), SW_SHOWNORMAL );
+	Log( "Launch %s %s: %s", g.name.c_str(), g.args.c_str(), ( INT_PTR )r > 32 ? "ok" : "failed" );
 }
 
 bool Library::Poll()
@@ -762,8 +771,8 @@ bool Library::Poll()
 			if ( g.path != r.path ) continue;
 			if ( r.coverOnly ) { if ( !r.image.empty() ) { g.image = r.image; g.cover = r.cover; } continue; }
 			g.looked = true;
-			if ( !r.appid ) continue;
-			g.appid = r.appid;
+			if ( !r.sgdb ) continue;
+			g.sgdb = r.sgdb;
 			g.developer = r.developer; g.year = r.year; g.about = r.about;
 			if ( !r.image.empty() ) { g.image = r.image; g.cover = r.cover; }
 		}
