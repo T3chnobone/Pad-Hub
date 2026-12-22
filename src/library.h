@@ -46,6 +46,7 @@ namespace Library
 	void UseCover( int i, const CoverPick &pick );         // downloads it in the background, then sets it
 	void SetSteamGridDbKey( const std::string &key );      // from Settings (kept in pad-hub.ini, never in the repo)
 	void TestCovers( const std::string &term );            // --test-covers: logs what each source finds
-	bool Poll();                            // applies finished lookups; true if anything changed
+	bool Poll();
+	bool HttpGetUrl( const std::wstring &url, std::string &out, const std::wstring &headers, unsigned long *status );   // GET over HTTPS                            // applies finished lookups; true if anything changed
 	void Shutdown();
 }

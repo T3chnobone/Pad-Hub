@@ -38,9 +38,14 @@ controller, lobby, profile, score and menu information with any game or tool tha
   next pad that joined takes over. Start on a joined pad picks a different player. Hints bottom
   right are drawn for the pad in control (Xbox letters, PlayStation shapes). Typing uses an
   on-screen keyboard (A type, B delete, X space, Y done). Outside full screen it's mouse only.
-- **Players** page: player names stay put and the games sit in one row, alphabetical, that scrolls
-  sideways (mouse wheel over the games, or the arrows at either end).
-- **Settings** page: pin the window to any screen corner, the top, bottom, left or right edge, or leave
+- **Players** page: players run across the top and games down the side, alphabetical. Click a
+  name to rename it, x to remove. The players scroll sideways (mouse wheel over them, or the arrows
+  at either end) and the games scroll down.
+- **Settings** opens in its own window (the Settings tab, or the tray menu). **Check for updates**
+  looks for a newer release on GitHub; if there is one, **Download and install** fetches it, swaps
+  the files in (settings, games and covers stay) and restarts Pad Hub. Releases are built by
+  `.github/workflows/release.yml` when a version tag like `v0.2.0` is pushed.
+- **Settings**: pin the window to any screen corner, the top, bottom, left or right edge, or leave
   it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
   fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.
   The same page has **Turn all pads off when Pad Hub quits** (on by default): wireless Xbox pads are

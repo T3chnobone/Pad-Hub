@@ -19,6 +19,7 @@
 #include "hub.h"
 #include "log.h"
 #include "library.h"
+#include "update.h"
 
 #pragma comment( lib, "windowscodecs.lib" )
 #pragma comment( lib, "ole32.lib" )
@@ -41,6 +42,8 @@ static SDL_Renderer *g_ren = nullptr;
 static HWND g_msgWnd = nullptr;
 static HICON g_trayIcon = nullptr;
 static bool g_running = true;
+static bool g_wantSettings = false;
+static Uint32 g_lastSettingsDraw = 0;   // tray menu: open the Settings window
 static bool g_wantShow = false;
 static UINT g_taskbarCreated = 0;
 static IWICImagingFactory *g_wic = nullptr;
@@ -334,12 +337,24 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_PSCROLL };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_PSCROLL, HIT_UPDATE };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
 static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
 static std::string g_editText;
 static std::vector<Hit> g_hits;
+struct SettingsWin
+{
+	SDL_Window *win = nullptr;
+	SDL_Renderer *ren = nullptr;
+	HWND hwnd = nullptr;
+	std::unordered_map<std::string, TextTex> text;
+	std::vector<Hit> hits;
+	int mouseX = -1, mouseY = -1, scroll = 0, contentH = 0, headerH = 0;
+	float drawScale = 1;
+	bool in = false;
+};
+static SettingsWin g_set;
 static int g_scroll = 0;
 static int g_contentH = 0;
 static int g_mouseX = -1, g_mouseY = -1;
@@ -363,6 +378,7 @@ static void ApplyAnchor( bool startup = false );
 static bool g_fullscreen = false;   // big-screen mode: borderless, covers the taskbar
 static void ToggleFullscreen();
 static float DpiScale();
+static HWND g_dpiHwnd = nullptr;   // while drawing the Settings window: its monitor's scaling
 static void LoadPics( float scale );
 static bool StartupEnabled();
 static void SetStartup( bool on );
@@ -589,8 +605,9 @@ static void DrawHeader( int winW )
 	{
 		int w = TextWidth( names[ t ], 13, true ) + 22;
 		SDL_Rect r = { tx, 9, w, 26 };
-		FillRound( r.x, r.y, r.w, r.h, 13, g_tab == t ? Rgba( 60, 66, 84 ) : ( Hover( r ) ? Rgba( 40, 44, 56 ) : Rgba( 30, 33, 42 ) ) );
-		UIText( names[ t ], r.x + w / 2, r.y + 5, 13, true, g_tab == t ? kText : kMuted, 1 );
+		bool sel = t == 2 ? g_set.win != nullptr : g_tab == t;
+		FillRound( r.x, r.y, r.w, r.h, 13, sel ? Rgba( 60, 66, 84 ) : ( Hover( r ) ? Rgba( 40, 44, 56 ) : Rgba( 30, 33, 42 ) ) );
+		UIText( names[ t ], r.x + w / 2, r.y + 5, 13, true, sel ? kText : kMuted, 1 );
 		g_hits.push_back( { r, HIT_TAB, "", t } );
 		tx += w + 6;
 	}
@@ -698,7 +715,7 @@ static void DrawPeople( int winW, int winH )
 	SDL_Rect clip = { 0, kHeaderH, winW, viewH };
 	SDL_RenderSetClipRect( g_ren, &clip );
 	std::vector<std::string> apps = PeopleApps();
-	const int nameW = 230, appW = 250, rowH = 48, delW = 84;
+	const int gameW = 220, colW = 240, rowH = 48;
 	int y = kHeaderH + 24 - g_scroll;
 	int x = 32;
 	UIText( "Link the profile each player uses in each game, so games with different names still know who's playing.", x, y, 15, false, kMuted, 0, winW - 64 );
@@ -709,23 +726,22 @@ static void DrawPeople( int winW, int winH )
 	g_hits.push_back( { add, HIT_PADD, "", 0 } );
 	y += 52;
 
-	if ( apps.empty() )
-	{
-		UIText( "No game has shared its profiles yet. Start GoldenEye or Micro Machines once while the hub is open.", x, y, 15, false, kMuted );
-		y += 30;
-	}
-	// Player names and Remove stay put; the games sit in one row that scrolls sideways
-	// (mouse wheel over the games, or the arrows at the ends of the headings).
-	int gx = x + nameW + 12 + delW + 20, gw = std::max( appW, winW - 32 - gx - 40 );
-	int totalW = ( int )apps.size() * ( appW + 12 ) - 12;
+	// Players run across the top and games down the side. Game names stay put; the
+	// players scroll sideways (mouse wheel over them, or the arrows by their names).
+	int n = ( int )g_hub.people.size();
+	int gx = x + gameW + 16 + 38, gw = std::max( colW, winW - 32 - gx - 38 );
+	int totalW = n * ( colW + 12 ) - 12;
 	g_peopleScrollMax = std::max( 0, totalW - gw );
 	g_peopleScrollX = std::clamp( g_peopleScrollX, 0, g_peopleScrollMax );
 	g_peopleGamesX = gx;
-	auto clipped = [ & ]( const SDL_Rect &r ) { return r.x >= gx - 1 && r.x + r.w <= gx + gw + 1; };
-	UIText( "Player", x + 4, y, 14, true, kMuted );
+	auto inside = [ & ]( const SDL_Rect &r ) { return r.x >= gx - 1 && r.x + r.w <= gx + gw + 1; };
+	SDL_Rect cols = Intersect( clip, { gx, kHeaderH, gw, viewH } );
+
+	// heading row: "Game", then each player's name (click to rename) with a remove button
+	UIText( "Game", x + 4, y + 10, 14, true, kMuted );
 	if ( g_peopleScrollMax > 0 )
 	{
-		SDL_Rect l = { gx - 34, y - 4, 28, 26 }, r = { gx + gw + 6, y - 4, 28, 26 };
+		SDL_Rect l = { gx - 34, y + 6, 28, 26 }, r = { gx + gw + 6, y + 6, 28, 26 };
 		bool canL = g_peopleScrollX > 0, canR = g_peopleScrollX < g_peopleScrollMax;
 		FillRound( l.x, l.y, l.w, l.h, 13, canL ? ( Hover( l ) ? kCardHi : Rgba( 44, 48, 60 ) ) : kCard );
 		FillRound( r.x, r.y, r.w, r.h, 13, canR ? ( Hover( r ) ? kCardHi : Rgba( 44, 48, 60 ) ) : kCard );
@@ -733,60 +749,69 @@ static void DrawPeople( int winW, int winH )
 		UIText( ">", r.x + 14, r.y + 3, 16, true, canR ? kText : kMuted, 1 );
 		g_hits.push_back( { l, HIT_PSCROLL, "", -1 } );
 		g_hits.push_back( { r, HIT_PSCROLL, "", 1 } );
-		// where the row is scrolled to
-		int barY = y + 20, thumbW = std::max( 30, gw * gw / std::max( 1, totalW ) );
+		int barY = y + rowH - 4, thumbW = std::max( 30, gw * gw / std::max( 1, totalW ) );
 		Fill( gx, barY, gw, 3, Rgba( 40, 44, 56 ) );
 		Fill( gx + ( gw - thumbW ) * g_peopleScrollX / std::max( 1, g_peopleScrollMax ), barY, thumbW, 3, kMuted );
 	}
-	SDL_Rect clipRow = { gx, std::max( kHeaderH, y - 4 ), gw, viewH };
-	SDL_Rect both;
-	both = Intersect( clip, clipRow );
-	SDL_RenderSetClipRect( g_ren, &both );
-	for ( size_t j = 0; j < apps.size(); ++j ) UIText( apps[ j ], gx + ( int )j * ( appW + 12 ) - g_peopleScrollX + 4, y, 14, true, kMuted, 0, appW - 8 );
-	SDL_RenderSetClipRect( g_ren, &clip );
-	y += 30;
-
-	for ( size_t i = 0; i < g_hub.people.size(); ++i )
+	SDL_RenderSetClipRect( g_ren, &cols );
+	for ( int i = 0; i < n; ++i )
 	{
+		int cx = gx + i * ( colW + 12 ) - g_peopleScrollX;
+		if ( cx + colW < gx || cx > gx + gw ) continue;
 		const Person &p = g_hub.people[ i ];
-		SDL_Rect nr = { x, y, nameW, rowH - 10 };
-		bool editing = g_editPerson == ( int )i;
+		SDL_Rect nr = { cx, y, colW - 40, rowH - 10 };
+		bool editing = g_editPerson == i;
 		FillRound( nr.x, nr.y, nr.w, nr.h, 8, editing ? Rgba( 54, 60, 78 ) : ( Hover( nr ) ? kCardHi : kCard ) );
 		if ( editing )
 		{
 			bool caret = ( SDL_GetTicks() / 500 ) % 2 == 0;
-			int tw = UIText( g_editText, nr.x + 12, nr.y + 8, 16, true, kText, 0, nameW - 30 );
+			int tw = UIText( g_editText, nr.x + 12, nr.y + 8, 16, true, kText, 0, nr.w - 24 );
 			if ( caret ) Fill( nr.x + 14 + tw, nr.y + 9, 2, 20, kText );
 		}
-		else UIText( p.name, nr.x + 12, nr.y + 8, 16, true, kText, 0, nameW - 24 );
-		g_hits.push_back( { nr, HIT_PNAME, "", ( int )i } );
-		SDL_Rect del = { x + nameW + 12, y + 5, delW, rowH - 20 };
-		FillRound( del.x, del.y, del.w, del.h, 14, Hover( del ) ? Rgba( 120, 50, 50 ) : Rgba( 44, 48, 60 ) );
-		UIText( "Remove", del.x + del.w / 2, del.y + 5, 13, false, kText, 1 );
-		g_hits.push_back( { del, HIT_PDEL, "", ( int )i } );
+		else UIText( p.name, nr.x + 12, nr.y + 8, 16, true, kText, 0, nr.w - 20 );
+		SDL_Rect del = { cx + colW - 34, y + 5, 28, 28 };
+		FillRound( del.x, del.y, del.w, del.h, 14, Hover( del ) ? Rgba( 140, 55, 55 ) : Rgba( 44, 48, 60 ) );
+		UIText( "x", del.x + 14, del.y + 4, 14, true, kText, 1 );
+		if ( inside( nr ) ) g_hits.push_back( { nr, HIT_PNAME, "", i } );
+		if ( inside( del ) ) g_hits.push_back( { del, HIT_PDEL, "", i } );
+	}
+	SDL_RenderSetClipRect( g_ren, &clip );
+	y += rowH + 6;
 
-		SDL_Rect rowClip = { gx, kHeaderH, gw, viewH };
-		both = Intersect( clip, rowClip );
-		SDL_RenderSetClipRect( g_ren, &both );
-		for ( size_t j = 0; j < apps.size(); ++j )
+	// one row per game
+	for ( size_t j = 0; j < apps.size(); ++j )
+	{
+		FillRound( x, y, gameW, rowH - 10, 8, Rgba( 24, 27, 35 ) );
+		UIText( apps[ j ], x + 12, y + 9, 15, true, kText, 0, gameW - 24 );
+		SDL_RenderSetClipRect( g_ren, &cols );
+		for ( int i = 0; i < n; ++i )
 		{
-			int cx = gx + ( int )j * ( appW + 12 ) - g_peopleScrollX;
-			if ( cx + appW < gx || cx > gx + gw ) continue;
-			FillRound( cx, y, appW, rowH - 10, 8, kCard );
+			int cx = gx + i * ( colW + 12 ) - g_peopleScrollX;
+			if ( cx + colW < gx || cx > gx + gw ) continue;
+			const Person &p = g_hub.people[ i ];
+			FillRound( cx, y, colW, rowH - 10, 8, kCard );
 			auto it = p.profiles.find( apps[ j ] );
 			bool linked = it != p.profiles.end();
-			UIText( linked ? it->second : "not linked", cx + appW / 2, y + 9, 15, linked, linked ? kText : kMuted, 1, appW - 70 );
-			SDL_Rect l = { cx, y, 32, rowH - 10 }, r = { cx + appW - 32, y, 32, rowH - 10 };
+			UIText( linked ? it->second : "not linked", cx + colW / 2, y + 9, 15, linked, linked ? kText : kMuted, 1, colW - 70 );
+			SDL_Rect l = { cx, y, 32, rowH - 10 }, r = { cx + colW - 32, y, 32, rowH - 10 };
 			UIText( "<", l.x + 16, l.y + 7, 18, true, Hover( l ) ? kText : kMuted, 1 );
 			UIText( ">", r.x + 16, r.y + 7, 18, true, Hover( r ) ? kText : kMuted, 1 );
-			if ( clipped( l ) ) g_hits.push_back( { l, HIT_PLINK, apps[ j ], ( int )i, -1 } );
-			if ( clipped( r ) ) g_hits.push_back( { r, HIT_PLINK, apps[ j ], ( int )i, 1 } );
+			if ( inside( l ) ) g_hits.push_back( { l, HIT_PLINK, apps[ j ], i, -1 } );
+			if ( inside( r ) ) g_hits.push_back( { r, HIT_PLINK, apps[ j ], i, 1 } );
 		}
 		SDL_RenderSetClipRect( g_ren, &clip );
 		y += rowH;
 	}
+	if ( apps.empty() )
+	{
+		UIText( "No game has shared its profiles yet. Start GoldenEye or Micro Machines once while the hub is open.", x, y + 6, 15, false, kMuted, 0, winW - 64 );
+		y += 30;
+	}
 	if ( g_hub.people.empty() )
-		UIText( "Nobody yet. Add a player, then use < > to pick their profile in each game.", x, y + 6, 15, false, kMuted );
+	{
+		UIText( "Nobody yet. Add a player, then use < > to pick their profile in each game.", x, y + 6, 15, false, kMuted, 0, winW - 64 );
+		y += 30;
+	}
 	g_contentH = y + g_scroll - kHeaderH + 40;
 	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
@@ -898,10 +923,165 @@ static void DrawSettings( int winW, int winH )
 		y += 30;
 	}
 
+	y += 10;
+	UIText( "Updates", x, y, 19, true, kText );
+	y += 32;
+	{
+		Update::State st = Update::GetState();
+		std::string latest = Update::Latest(), msg = Update::Message();
+		UIText( std::string( "This is Pad Hub " ) + Update::Version() + ".", x, y, 15, false, kMuted, 0, w );
+		y += 28;
+		std::string status, button;
+		int action = -1;
+		switch ( st )
+		{
+		case Update::IDLE: button = "Check for updates"; action = 0; break;
+		case Update::CHECKING: status = "Checking GitHub for a newer version..."; break;
+		case Update::UP_TO_DATE: status = msg.empty() ? "You have the latest version." : msg; button = "Check again"; action = 0; break;
+		case Update::AVAILABLE: status = "Version " + latest + " is available."; button = "Download and install (restarts Pad Hub)"; action = 1; break;
+		case Update::DOWNLOADING: status = "Downloading version " + latest + "..."; break;
+		case Update::READY: status = "Installing version " + latest + ". Pad Hub will restart."; break;
+		case Update::FAILED: status = msg; button = "Try again"; action = 0; break;
+		}
+		if ( action >= 0 )
+		{
+			int bw = TextWidth( button, 14, true ) + 30;
+			SDL_Rect r = { x, y, bw, 30 };
+			bool main = action == 1;
+			FillRound( r.x, r.y, r.w, r.h, 15, main ? ( Hover( r ) ? Rgba( 70, 170, 100 ) : kAccent ) : ( Hover( r ) ? kCardHi : Rgba( 44, 48, 60 ) ) );
+			UIText( button, r.x + bw / 2, r.y + 6, 14, true, main ? Rgba( 10, 30, 14 ) : kText, 1 );
+			g_hits.push_back( { r, HIT_UPDATE, "", action } );
+			y += 40;
+		}
+		if ( !status.empty() ) { UIText( status, x, y, 14, st == Update::AVAILABLE, st == Update::FAILED ? kWarn : kText, 0, w ); y += 24; }
+		UIText( "Your settings, games and covers are kept when it updates.", x, y, 13, false, kMuted, 0, w );
+		y += 30;
+	}
+
 	g_contentH = y + g_scroll - kHeaderH + 16;
 	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
 	SDL_RenderSetClipRect( g_ren, nullptr );
+}
+
+// ---------------------------------------------------------------------------
+// Settings window: its own SDL window and renderer. The drawing code works on one set of
+// globals, so they're swapped with the Settings window's while it draws or handles input.
+// ---------------------------------------------------------------------------
+
+static void SwapSettings()
+{
+	std::swap( g_ren, g_set.ren );
+	std::swap( g_text, g_set.text );
+	std::swap( g_hits, g_set.hits );
+	std::swap( g_mouseX, g_set.mouseX );
+	std::swap( g_mouseY, g_set.mouseY );
+	std::swap( g_scroll, g_set.scroll );
+	std::swap( g_contentH, g_set.contentH );
+	std::swap( g_drawScale, g_set.drawScale );
+	std::swap( kHeaderH, g_set.headerH );
+	g_set.in = !g_set.in;
+}
+
+static void OpenSettings()
+{
+	if ( g_set.win )
+	{
+		SDL_ShowWindow( g_set.win );
+		SDL_RaiseWindow( g_set.win );
+		return;
+	}
+	float dpi = DpiScale();
+	g_set.win = SDL_CreateWindow( "Pad Hub Settings", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, ( int )( 640 * dpi ), ( int )( 820 * dpi ), SDL_WINDOW_RESIZABLE );
+	if ( !g_set.win ) { Log( "Settings window failed: %s", SDL_GetError() ); return; }
+	g_set.ren = SDL_CreateRenderer( g_set.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC );
+	if ( !g_set.ren ) g_set.ren = SDL_CreateRenderer( g_set.win, -1, 0 );
+	if ( !g_set.ren ) { SDL_DestroyWindow( g_set.win ); g_set.win = nullptr; return; }
+	SDL_SetWindowMinimumSize( g_set.win, ( int )( 480 * dpi ), ( int )( 360 * dpi ) );
+	g_set.hwnd = FindWindowW( L"SDL_app", L"Pad Hub Settings" );
+	g_set.scroll = 0;
+	g_set.headerH = 0;
+	g_set.mouseX = g_set.mouseY = -1;
+	SDL_RaiseWindow( g_set.win );
+}
+
+static void CloseSettings()
+{
+	if ( !g_set.win ) return;
+	for ( auto &kv : g_set.text ) if ( kv.second.tex ) SDL_DestroyTexture( kv.second.tex );
+	g_set.text.clear();
+	g_set.hits.clear();
+	SDL_DestroyRenderer( g_set.ren );
+	SDL_DestroyWindow( g_set.win );
+	g_set.win = nullptr;
+	g_set.ren = nullptr;
+	g_set.hwnd = nullptr;
+}
+
+static void DrawSettingsWindow()
+{
+	if ( !g_set.win ) return;
+	SwapSettings();
+	g_dpiHwnd = g_set.hwnd;
+	int outW, outH;
+	SDL_GetRendererOutputSize( g_ren, &outW, &outH );
+	g_drawScale = DpiScale();
+	SDL_RenderSetScale( g_ren, g_drawScale, g_drawScale );
+	g_hits.clear();
+	SDL_SetRenderDrawBlendMode( g_ren, SDL_BLENDMODE_BLEND );
+	SDL_SetRenderDrawColor( g_ren, kBg.r, kBg.g, kBg.b, 255 );
+	SDL_RenderClear( g_ren );
+	DrawSettings( ( int )( outW / g_drawScale ), ( int )( outH / g_drawScale ) );
+	SDL_RenderPresent( g_ren );
+	g_dpiHwnd = nullptr;
+	SwapSettings();
+}
+
+static Uint32 EventWindow( const SDL_Event &e )
+{
+	switch ( e.type )
+	{
+	case SDL_WINDOWEVENT: return e.window.windowID;
+	case SDL_MOUSEMOTION: return e.motion.windowID;
+	case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: return e.button.windowID;
+	case SDL_MOUSEWHEEL: return e.wheel.windowID;
+	case SDL_KEYDOWN: return e.key.windowID;
+	case SDL_TEXTINPUT: return e.text.windowID;
+	default: return 0;
+	}
+}
+
+static void OnMouseDown( int mx, int my );
+// true if the event was for the Settings window (and has been handled)
+static bool SettingsEvent( const SDL_Event &e )
+{
+	if ( !g_set.win ) return false;
+	Uint32 id = EventWindow( e );
+	if ( !id || id != SDL_GetWindowID( g_set.win ) ) return false;
+	if ( e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_CLOSE ) { CloseSettings(); return true; }
+	if ( e.type == SDL_KEYDOWN && e.key.sym == 27 ) { CloseSettings(); return true; }
+	bool clicked = false;
+	Hit hit = {};
+	SwapSettings();
+	if ( e.type == SDL_MOUSEMOTION ) { g_mouseX = ( int )( e.motion.x / g_drawScale ); g_mouseY = ( int )( e.motion.y / g_drawScale ); }
+	else if ( e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT )
+	{
+		int mx = ( int )( e.button.x / g_drawScale ), my = ( int )( e.button.y / g_drawScale );
+		for ( auto &h : g_hits ) if ( Inside( h.r, mx, my ) ) { hit = h; clicked = true; break; }
+	}
+	else if ( e.type == SDL_MOUSEWHEEL ) g_scroll -= e.wheel.y * 60;
+	else if ( e.type == SDL_WINDOWEVENT && e.window.event == 11 /* SDL_WINDOWEVENT_LEAVE */ ) g_mouseX = g_mouseY = -1;
+	SwapSettings();
+	if ( clicked )
+	{
+		// run the click with the main window's globals (it can re-layout the main window)
+		std::vector<Hit> saved;
+		std::swap( saved, g_hits );
+		g_hits.push_back( hit );
+		OnMouseDown( hit.r.x, hit.r.y );
+		std::swap( saved, g_hits );
+	}
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,8 +2034,11 @@ static void OnMouseDown( int mx, int my )
 		if ( h.kind != HIT_PNAME ) CommitEdit();
 		switch ( h.kind )
 		{
-		case HIT_TAB: g_tab = h.arg; g_scroll = 0; return;
-		case HIT_PSCROLL: g_peopleScrollX = std::clamp( g_peopleScrollX + h.arg * 262, 0, g_peopleScrollMax ); return;
+		case HIT_TAB:
+			if ( h.arg == 2 ) { OpenSettings(); return; }   // Settings has its own window
+			g_tab = h.arg; g_scroll = 0; return;
+		case HIT_UPDATE: if ( h.arg == 0 ) Update::Check(); else Update::Install(); return;
+		case HIT_PSCROLL: g_peopleScrollX = std::clamp( g_peopleScrollX + h.arg * 252, 0, g_peopleScrollMax ); return;
 		case HIT_ANCHOR:
 			g_hub.SetSetting( "anchor", kAnchors[ h.arg ].key );
 			ApplyAnchor();
@@ -1967,6 +2150,9 @@ static BOOL CALLBACK FindSdlWindow( HWND h, LPARAM lp )
 	wchar_t cls[ 32 ] = {};
 	GetClassNameW( h, cls, 32 );
 	if ( wcscmp( cls, L"SDL_app" ) ) return TRUE;
+	wchar_t title[ 64 ] = {};
+	GetWindowTextW( h, title, 64 );
+	if ( wcscmp( title, L"Pad Hub" ) ) return TRUE;   // not the Settings window
 	*( HWND * )lp = h;
 	return FALSE;
 }
@@ -1985,7 +2171,7 @@ static float DpiScale()
 {
 	typedef UINT ( WINAPI *GetDpiForWindow_fn )( HWND );
 	static GetDpiForWindow_fn fn = ( GetDpiForWindow_fn )GetProcAddress( GetModuleHandleW( L"user32.dll" ), "GetDpiForWindow" );
-	HWND h = HubHwnd();
+	HWND h = g_dpiHwnd ? g_dpiHwnd : HubHwnd();
 	UINT dpi = fn && h ? fn( h ) : 0;
 	return dpi ? dpi / 96.0f : 1.0f;
 }
@@ -2201,7 +2387,7 @@ static LRESULT CALLBACK MsgWndProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
 			PostMessage( hwnd, WM_NULL, 0, 0 );
 			DestroyMenu( m );
 			if ( cmd == IDM_OPEN ) g_wantShow = true;
-			else if ( cmd == IDM_SETTINGS ) { g_tab = 2; g_scroll = 0; g_wantShow = true; }
+			else if ( cmd == IDM_SETTINGS ) g_wantSettings = true;
 			else if ( cmd == IDM_STARTUP ) SetStartup( !StartupEnabled() );
 			else if ( cmd == IDM_KEEPLED ) g_hub.SetSetting( "keep_led", g_hub.Setting( "keep_led", "1" ) == "1" ? "0" : "1" );
 			else if ( cmd == IDM_QUIT ) g_running = false;
@@ -2416,6 +2602,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 		int got = SDL_WaitEventTimeout( &e, visible ? 15 : 40 );
 		while ( got )
 		{
+			if ( SettingsEvent( e ) ) { got = SDL_PollEvent( &e ); continue; }
 			switch ( e.type )
 			{
 			case SDL_WINDOWEVENT:
@@ -2438,7 +2625,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 			}
 			case SDL_MOUSEWHEEL:
 				if ( g_tab == 0 && g_layout == LAYOUT_ROW ) g_scroll += ( e.wheel.x - e.wheel.y ) * 60;   // the row scrolls sideways
-				else if ( g_tab == 1 && ( e.wheel.x || g_mouseX >= g_peopleGamesX ) )   // Players: the games row scrolls sideways
+				else if ( g_tab == 1 && ( e.wheel.x || g_mouseX >= g_peopleGamesX ) )   // Players: the players scroll sideways
 					g_peopleScrollX = std::clamp( g_peopleScrollX + ( e.wheel.x - e.wheel.y ) * 60, 0, g_peopleScrollMax );
 				else g_scroll -= e.wheel.y * 60;
 				break;
@@ -2495,6 +2682,12 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 		Uint32 now = SDL_GetTicks();
 		g_hub.Tick( now );
 		Library::Poll();   // Steam lookups that finished in the background
+		if ( g_wantSettings ) { g_wantSettings = false; OpenSettings(); }
+		if ( Update::GetState() == Update::READY && g_running )
+		{
+			// the new version is unpacked: hand over to the installer script and quit properly
+			if ( Update::Restart() ) g_running = false;
+		}
 		if ( g_hub.pads.size() != lastPadCount ) { lastPadCount = g_hub.pads.size(); ApplyAnchor(); }   // resize the row/column
 		if ( g_wantShow ) { g_wantShow = false; ShowHub(); visible = true; }
 		if ( now - lastTip > 2000 ) { lastTip = now; UpdateTrayTip(); }
@@ -2504,7 +2697,9 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 			Draw( now );
 			SDL_RenderPresent( g_ren );
 		}
+		if ( g_set.win && now - g_lastSettingsDraw >= 16 ) { g_lastSettingsDraw = now; DrawSettingsWindow(); }
 	}
+	CloseSettings();
 
 	Log( "Pad Hub quitting" );
 	RemoveTrayIcon();

@@ -90,6 +90,7 @@ enum
 	X( SDL_SetWindowFullscreen, int, ( SDL_Window *, Uint32 ), 1 ) \
 	X( SDL_RestoreWindow, void, ( SDL_Window * ), 1 ) \
 	X( SDL_GetWindowFlags, Uint32, ( SDL_Window * ), 1 ) \
+	X( SDL_GetWindowID, Uint32, ( SDL_Window * ), 1 ) \
 	X( SDL_SetWindowMinimumSize, void, ( SDL_Window *, int, int ), 1 ) \
 	X( SDL_SetWindowIcon, void, ( SDL_Window *, SDL_Surface * ), 0 ) \
 	X( SDL_CreateRGBSurfaceWithFormatFrom, SDL_Surface *, ( void *, int, int, int, int, Uint32 ), 0 ) \

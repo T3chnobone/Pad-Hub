@@ -499,6 +499,14 @@ static void Queue( const Job &job )
 	s_wake.notify_one();
 }
 
+bool Library::HttpGetUrl( const std::wstring &url, std::string &out, const std::wstring &headers, unsigned long *status )
+{
+	DWORD st = 0;
+	bool ok = HttpGet( url, out, headers, &st );
+	if ( status ) *status = st;
+	return ok;
+}
+
 void Library::Search( const std::string &name ) { Queue( { "", name, 0, JOB_SEARCH } ); }
 
 void Library::FindCovers( int i, const std::string &term )

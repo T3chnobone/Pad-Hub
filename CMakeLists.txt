@@ -11,9 +11,14 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(PADHUB_SDL2_DLL "C:/Program Files (x86)/Steam/steamapps/sourcemods/gesource/bin/SDL2.dll" CACHE FILEPATH "SDL2.dll copied next to the exe")
 
 add_executable(pad-hub WIN32
-	src/main.cpp src/hub.cpp src/json.cpp src/sdl_dyn.cpp src/log.cpp src/padpower.cpp src/library.cpp
-	src/hub.h src/json.h src/sdl_dyn.h src/log.h src/padpower.h src/library.h)
+	src/main.cpp src/hub.cpp src/json.cpp src/sdl_dyn.cpp src/log.cpp src/padpower.cpp src/library.cpp src/update.cpp
+	src/hub.h src/json.h src/sdl_dyn.h src/log.h src/padpower.h src/library.h src/update.h src/version.h)
 target_compile_definitions(pad-hub PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
+# Release builds pass the version from the git tag (see .github/workflows/release.yml)
+set(PADHUB_VERSION "" CACHE STRING "Version shown in Settings and compared with GitHub releases")
+if(PADHUB_VERSION)
+	target_compile_definitions(pad-hub PRIVATE PADHUB_VERSION="${PADHUB_VERSION}")
+endif()
 target_compile_options(pad-hub PRIVATE /W3 /utf-8)
 
 add_custom_command(TARGET pad-hub POST_BUILD
