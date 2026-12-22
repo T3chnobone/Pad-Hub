@@ -938,28 +938,39 @@ void Hub::UpdateXInputSlots( Uint32 now )
 	}
 }
 
+// Lights off, then power off: XInput for wireless Xbox pads, dropping the Bluetooth link
+// for PS4 / PS5 pads (which switches them off). Wired pads just go dark.
+static void PadLightsOff( Pad &p )
+{
+	if ( !p.gc || !p.hasLed ) return;
+	if ( p.type == PADTYPE_PS5 ) SDL_GameControllerSetPlayerIndex( p.gc, -1 );   // player dots off
+	SDL_GameControllerSetLED( p.gc, 0, 0, 0 );
+	p.ledSet = false;   // don't let the light keep-alive turn it back on
+}
+
+static void PadPowerOff( Pad &p )
+{
+	if ( !p.gc ) return;
+	if ( p.xinputSlot >= 0 )
+		Log( "%s: XInput power off slot %d %s", p.id.c_str(), p.xinputSlot + 1, XI_PowerOff( p.xinputSlot ) ? "sent" : "not available" );
+	// Only does anything for a pad connected over Bluetooth; a wired pad just keeps its lights off.
+	if ( ( p.type == PADTYPE_PS4 || p.type == PADTYPE_PS5 ) && !p.serial.empty() && BT_Disconnect( p.serial ) )
+		Log( "%s: Bluetooth link dropped, pad switches off", p.id.c_str() );
+}
+
+void Hub::TurnPadOff( Pad &p )
+{
+	PadLightsOff( p );
+	if ( p.hasLed ) Sleep( 200 );   // SDL sends light changes from its own thread; let them go out
+	PadPowerOff( p );
+}
+
 void Hub::TurnPadsOff()
 {
 	bool lights = false;
-	for ( auto &p : pads )
-	{
-		if ( !p.gc ) continue;
-		if ( p.hasLed )
-		{
-			if ( p.type == PADTYPE_PS5 ) SDL_GameControllerSetPlayerIndex( p.gc, -1 );   // player dots off
-			SDL_GameControllerSetLED( p.gc, 0, 0, 0 );
-			lights = true;
-		}
-		if ( p.xinputSlot >= 0 )
-			Log( "%s: XInput power off slot %d %s", p.id.c_str(), p.xinputSlot + 1, XI_PowerOff( p.xinputSlot ) ? "sent" : "not available" );
-	}
-	if ( lights ) Sleep( 300 );   // SDL sends light changes from its own thread; let them go out
-	for ( auto &p : pads )
-	{
-		if ( !p.gc || ( p.type != PADTYPE_PS4 && p.type != PADTYPE_PS5 ) || p.serial.empty() ) continue;
-		// Only does anything for a pad connected over Bluetooth; a wired pad just keeps its lights off.
-		if ( BT_Disconnect( p.serial ) ) Log( "%s: Bluetooth link dropped, pad switches off", p.id.c_str() );
-	}
+	for ( auto &p : pads ) { lights |= p.gc && p.hasLed; PadLightsOff( p ); }
+	if ( lights ) Sleep( 300 );
+	for ( auto &p : pads ) PadPowerOff( p );
 }
 
 void Hub::Tick( Uint32 now )

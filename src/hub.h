@@ -67,6 +67,7 @@ public:
 	void OnButton( SDL_JoystickID inst );
 	void Tick( Uint32 now );     // sockets, battery, LED keep-alive, broadcasts
 	void TurnPadsOff();          // on quit: lights off, wireless pads powered off where Windows allows
+	void TurnPadOff( Pad &pad ); // the same for one pad
 
 	void AddDemoPads();
 

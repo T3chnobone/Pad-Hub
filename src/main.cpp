@@ -1694,12 +1694,13 @@ static void DrawCoverPicker( int winW, int winH )
 }
 
 // ---------------------------------------------------------------------------
-// Joining in full screen: each pad shows dimmed with "Press Start to join". Start
-// joins, left / right picks who's playing (from the Players tab), the bottom face
-// button accepts. The first pad to join drives the menus; if it leaves or is
-// unplugged, the next one to have joined takes over.
+// Joining (every interface): a pad that connects picks who's playing straight away
+// (left / right through the Players tab, a new player, Guest, or "Turn this pad off"),
+// and the bottom face button accepts. In full screen the first player drives the menus;
+// if they leave, turn their pad off or unplug it, another joined player presses Start to
+// take charge.
 // ---------------------------------------------------------------------------
-struct JoinState { int stage = 0; int choice = 0; int order = 0; std::string name; };   // stage 0 waiting, 1 choosing, 2 joined
+struct JoinState { int stage = 0; int choice = 0; int order = 0; std::string name; bool off = false; };   // stage 0 waiting, 1 choosing, 2 joined
 static std::map<std::string, JoinState> g_join;     // by pad id
 static std::string g_menuPadId;                     // joined pad that drives the menus
 static int g_joinOrder = 0;
@@ -1718,17 +1719,31 @@ static const Pad *MenuPad()
 	return nullptr;
 }
 
-// Who a pad can join as: everyone on the Players tab, then a new player, then Guest
+// Who a pad can join as: everyone on the Players tab, then a new player, Guest, and
+// "Turn this pad off" (not a player: picking it switches the pad off)
 static std::vector<std::string> JoinChoices()
 {
 	std::vector<std::string> c;
 	for ( auto &p : g_hub.people ) c.push_back( p.name );
 	c.push_back( "New player" );
 	c.push_back( "Guest" );
+	c.push_back( "Turn this pad off" );
 	return c;
 }
 
-// Drop pads that went away; hand the menus to the next pad that joined
+static bool Joined( const JoinState &js ) { return js.order > 0 && js.stage >= 1; }   // re-picking still counts
+
+static bool AnyJoined()
+{
+	for ( auto &kv : g_join ) if ( Joined( kv.second ) ) return true;
+	return false;
+}
+
+static void StartChoosing( Pad &p, JoinState &js );
+static Uint32 g_startTicks = 0;
+
+// Pads that went away are dropped; a pad that just connected picks its player. If the pad
+// in charge of the menu leaves, nobody is until another joined player presses Start.
 static void TidyJoins()
 {
 	for ( auto it = g_join.begin(); it != g_join.end(); )
@@ -1737,20 +1752,24 @@ static void TidyJoins()
 		for ( auto &p : g_hub.pads ) if ( p.id == it->first ) there = true;
 		it = there ? std::next( it ) : g_join.erase( it );
 	}
-	auto joined = []( const JoinState &js ) { return js.order > 0 && js.stage >= 1; };   // re-picking still counts
+	for ( auto &p : g_hub.pads )
+		if ( !g_join.count( p.id ) )
+		{
+			StartChoosing( p, g_join[ p.id ] );
+			// show the hub (without taking focus from a game) so the player can see the choice
+			HWND h = HubHwnd();
+			if ( h && !IsWindowVisible( h ) && SDL_GetTicks() - g_startTicks > 3000 ) ShowWindow( h, SW_SHOWNOACTIVATE );
+		}
 	auto menu = g_join.find( g_menuPadId );
-	if ( menu != g_join.end() && joined( menu->second ) ) return;
-	g_menuPadId.clear();
-	int best = 1 << 30;
-	for ( auto &kv : g_join )
-		if ( joined( kv.second ) && kv.second.order < best ) { best = kv.second.order; g_menuPadId = kv.first; }
+	if ( menu == g_join.end() || !Joined( menu->second ) ) g_menuPadId.clear();
 }
 
 static void StartChoosing( Pad &p, JoinState &js )
 {
 	std::vector<std::string> c = JoinChoices();
 	js.stage = 1;
-	js.choice = ( int )c.size() - 2;   // New player, unless someone free is on the list
+	js.off = false;
+	js.choice = ( int )c.size() - 3;   // New player, unless someone free is on the list
 	auto it = std::find( c.begin(), c.end(), js.name );
 	if ( !js.name.empty() && it != c.end() ) { js.choice = ( int )( it - c.begin() ); return; }
 	for ( size_t i = 0; i < g_hub.people.size(); ++i )
@@ -1765,7 +1784,15 @@ static void AcceptJoin( Pad &p, JoinState &js )
 {
 	std::vector<std::string> c = JoinChoices();
 	js.choice = std::clamp( js.choice, 0, ( int )c.size() - 1 );
-	if ( js.choice == ( int )c.size() - 2 )   // a new player, added to the Players tab
+	if ( js.choice == ( int )c.size() - 1 )   // "Turn this pad off"
+	{
+		js = JoinState();
+		js.off = true;
+		if ( p.id == g_menuPadId ) g_menuPadId.clear();   // someone else takes charge with Start
+		g_hub.TurnPadOff( p );
+		return;
+	}
+	if ( js.choice == ( int )c.size() - 3 )   // a new player, added to the Players tab
 	{
 		std::string name = "Player " + std::to_string( g_hub.people.size() + 1 );
 		g_hub.AddPerson( name );
@@ -1774,6 +1801,13 @@ static void AcceptJoin( Pad &p, JoinState &js )
 	else js.name = c[ js.choice ];
 	js.stage = 2;
 	if ( !js.order ) js.order = ++g_joinOrder;
+	// the only player: in charge of the menu straight away (else the others are asked to press Start)
+	if ( g_menuPadId.empty() )
+	{
+		bool others = false;
+		for ( auto &kv : g_join ) if ( kv.first != p.id && Joined( kv.second ) ) others = true;
+		if ( !others ) g_menuPadId = p.id;
+	}
 	TidyJoins();
 }
 
@@ -1940,31 +1974,42 @@ static void PadButton( int b )
 
 // Every pad press in full screen: joining, picking who's playing, then (for the pad
 // in control) the menus. Back / Select leaves.
-static void JoinButton( SDL_JoystickID inst, int b )
+// Pad presses for joining (any interface): a new pad picks its player straight away, even
+// while a game has focus. Everything else needs Pad Hub focused: Start to join again, Start
+// to take charge of the menu when nobody is, Start to pick a different player, Back to
+// leave, and (full screen, for the pad in charge) the menus.
+static void JoinButton( SDL_JoystickID inst, int b, bool focused )
 {
 	Pad *p = PadByInst( inst );
 	if ( !p ) return;
 	TidyJoins();
 	JoinState &js = g_join[ p->id ];
-	if ( js.stage == 0 )
-	{
-		if ( b == 6 ) { js.order = 0; StartChoosing( *p, js ); }
-		return;
-	}
 	if ( js.stage == 1 )
 	{
 		int n = ( int )JoinChoices().size();
 		if ( b == 13 ) js.choice = ( js.choice + n - 1 ) % n;
 		else if ( b == 14 ) js.choice = ( js.choice + 1 ) % n;
 		else if ( b == 0 ) AcceptJoin( *p, js );
-		else if ( b == 1 ) { js.stage = js.order ? 2 : 0; }   // back out (to joined, if re-picking)
+		else if ( b == 1 && js.order ) js.stage = 2;   // back out of re-picking
+		return;
+	}
+	if ( !focused ) return;
+	if ( js.stage == 0 )
+	{
+		if ( b == 6 ) { js.order = 0; StartChoosing( *p, js ); }
 		return;
 	}
 	bool panel = PanelOpen();
-	if ( b == 4 && !panel ) { js.stage = 0; js.order = 0; TidyJoins(); return; }   // Back / Select: leave
+	if ( b == 4 && !panel )   // Back / Select: leave
+	{
+		js.stage = 0; js.order = 0;
+		if ( p->id == g_menuPadId ) g_menuPadId.clear();
+		return;
+	}
+	if ( b == 6 && g_menuPadId.empty() ) { g_menuPadId = p->id; return; }   // take charge of the menu
 	if ( p->id != g_menuPadId ) { if ( b == 6 ) StartChoosing( *p, js ); return; }
 	if ( b == 6 && !panel ) { StartChoosing( *p, js ); return; }   // Start: pick a different player
-	PadButton( b );
+	if ( NavActive() ) PadButton( b );
 }
 
 // Focus ring and button hints, drawn last
@@ -1972,7 +2017,7 @@ static void DrawPadOverlay( int winW, int winH )
 {
 	if ( JoinActive() && g_menuPadId.empty() && !g_hub.pads.empty() )
 	{
-		std::string t = "Press Start on a controller to join";
+		std::string t = AnyJoined() ? "Press Start to take charge of the menu" : "Pick a player on a controller to join";
 		int tw = TextWidth( t, 15, true );
 		FillRound( winW - tw - 44, winH - 46, tw + 28, 32, 16, Rgba( 0, 0, 0, 150 ) );
 		UIText( t, winW - 30 - tw, winH - 39, 15, true, kText );
@@ -2094,7 +2139,7 @@ static void DrawJoinCard( Pad &p, int x, int y, Uint32 now )
 	if ( js.stage == 2 )
 	{
 		DrawCard( p, x, y, now );
-		bool menu = p.id == g_menuPadId;
+		bool menu = p.id == g_menuPadId && g_fullscreen;
 		std::string label = js.name + ( menu ? "  \xC2\xB7  menus" : "" );
 		int w = std::min( kCardW - 16, TextWidth( label, 12, true ) + 18 );
 		FillRound( x + 8, y + 8, w, 22, 11, menu ? Rgba( 230, 190, 70 ) : kAccent );
@@ -2114,7 +2159,7 @@ static void DrawJoinCard( Pad &p, int x, int y, Uint32 now )
 	if ( js.stage == 0 )
 	{
 		bool blink = ( now / 700 ) % 2 == 0;
-		UIText( "Press Start to Join", x + kCardW / 2, ty + 2, 15, true, blink ? kText : kMuted, 1, w );
+		UIText( js.off ? "Turned off  \xC2\xB7  Start to join" : "Press Start to Join", x + kCardW / 2, ty + 2, 15, true, blink ? kText : kMuted, 1, w );
 		UIText( p.type == PADTYPE_XBOXONE ? "Xbox One / Series" : Hub::TypeName( p.type ), x + kCardW / 2, ty + 24, 11, false, kMuted, 1, w );
 		return;
 	}
@@ -2122,8 +2167,9 @@ static void DrawJoinCard( Pad &p, int x, int y, Uint32 now )
 	js.choice = std::clamp( js.choice, 0, ( int )c.size() - 1 );
 	UIText( "<", x + 14, ty, 18, true, kMuted, 1 );
 	UIText( ">", x + kCardW - 14, ty, 18, true, kMuted, 1 );
-	UIText( c[ js.choice ], x + kCardW / 2, ty + 2, 15, true, kText, 1, kCardW - 56 );
-	UIText( ButtonName( 0, p.type ) + " to join  \xC2\xB7  " + ButtonName( 1, p.type ) + " to leave", x + kCardW / 2, ty + 26, 11, false, kMuted, 1, w );
+	bool offPick = js.choice == ( int )c.size() - 1;
+	UIText( c[ js.choice ], x + kCardW / 2, ty + 2, 15, true, offPick ? kWarn : kText, 1, kCardW - 56 );
+	UIText( ButtonName( 0, p.type ) + ( offPick ? " to turn it off" : " to pick" ) + ( js.order ? "  \xC2\xB7  " + ButtonName( 1, p.type ) + " to keep " + js.name : "" ), x + kCardW / 2, ty + 26, 11, false, kMuted, 1, w );
 }
 
 static void DrawHome( int winW, int winH, Uint32 now )
@@ -2143,7 +2189,6 @@ static void DrawHome( int winW, int winH, Uint32 now )
 		strip = { g_stripSide == 2 ? 0 : winW - stripW, top, stripW, availH };
 		lib = { g_stripSide == 2 ? stripW : 0, top, winW - stripW, availH };
 	}
-	if ( JoinActive() ) TidyJoins();
 	Fill( strip.x, strip.y, strip.w, strip.h, Rgba( 13, 15, 20 ) );
 	SDL_RenderSetClipRect( g_ren, &strip );
 	if ( n == 0 )
@@ -2156,8 +2201,7 @@ static void DrawHome( int winW, int winH, Uint32 now )
 	{
 		int cx = row ? strip.x + start + i * ( kCardW + kGap ) : strip.x + kGap;
 		int cy = row ? strip.y + kGap : strip.y + start + i * ( kCardH + kGap );
-		if ( JoinActive() ) DrawJoinCard( g_hub.pads[ i ], cx, cy, now );
-		else DrawCard( g_hub.pads[ i ], cx, cy, now );
+		DrawJoinCard( g_hub.pads[ i ], cx, cy, now );
 	}
 	SDL_RenderSetClipRect( g_ren, nullptr );
 	DrawLibrary( lib );
@@ -2249,7 +2293,7 @@ static void Draw( Uint32 now )
 		int cx = x0 + ( i % cols ) * ( kCardW + kGap );
 		int cy = kHeaderH + kGap + ( i / cols ) * ( kCardH + kGap ) - scrollY;
 		if ( cy > winH || cy + kCardH < kHeaderH || cx > winW || cx + kCardW < 0 ) continue;
-		DrawCard( g_hub.pads[ i ], cx, cy, now );
+		DrawJoinCard( g_hub.pads[ i ], cx, cy, now );
 	}
 	// hits under the header are not clickable
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), []( const Hit &h ) { return h.r.y + h.r.h < kHeaderH; } ), g_hits.end() );
@@ -2841,6 +2885,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 	g_msgWnd = CreateWindowExW( WS_EX_TOOLWINDOW, kMsgClass, L"Pad Hub", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr );
 	g_taskbarCreated = RegisterWindowMessageW( L"TaskbarCreated" );
 	AddTrayIcon();
+	g_startTicks = SDL_GetTicks();
 	Library::Load();
 	Library::SetSteamGridDbKey( g_hub.Setting( "steamgriddb_key" ) );
 	ApplyUiMode();
@@ -2887,16 +2932,16 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 			case SDL_CONTROLLERBUTTONDOWN:
 				g_hub.OnButton( e.cbutton.which );
 				// pads drive the Full home page only while Pad Hub is the focused window
-				if ( JoinActive() && ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) ) JoinButton( e.cbutton.which, e.cbutton.button );
+				JoinButton( e.cbutton.which, e.cbutton.button, ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) != 0 );
 				break;
 			case SDL_CONTROLLERAXISMOTION:
-				if ( e.caxis.axis <= 1 && JoinActive() && ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) )
+				if ( e.caxis.axis <= 1 )
 				{
 					// left stick acts as a d-pad: one move each time it's pushed past half way
 					static std::map<int, std::pair<int, int>> held;
 					int &last = e.caxis.axis == 0 ? held[ e.caxis.which ].first : held[ e.caxis.which ].second;
 					int dir = e.caxis.value > 16000 ? 1 : e.caxis.value < -16000 ? -1 : 0;
-					if ( dir && dir != last ) JoinButton( e.caxis.which, e.caxis.axis == 0 ? ( dir < 0 ? 13 : 14 ) : ( dir < 0 ? 11 : 12 ) );
+					if ( dir && dir != last ) JoinButton( e.caxis.which, e.caxis.axis == 0 ? ( dir < 0 ? 13 : 14 ) : ( dir < 0 ? 11 : 12 ), ( SDL_GetWindowFlags( g_window ) & SDL_WINDOW_INPUT_FOCUS ) != 0 );
 					last = dir;
 				}
 				break;
@@ -2944,6 +2989,7 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 
 		Uint32 now = SDL_GetTicks();
 		g_hub.Tick( now );
+		TidyJoins();   // new pads pick their player
 		Library::Poll();   // lookups that finished in the background
 		if ( g_wantSettings ) { g_wantSettings = false; OpenSettings(); }
 		PollInstall();

@@ -34,14 +34,18 @@ controller, lobby, profile, score and menu information with any game or tool tha
   from steamgriddb.com, then **Paste key** in Settings; it's kept in `pad-hub.ini` on this PC only)
   and **OpenRetro** (box art from openretro.org, mostly Amiga and other retro systems), shown side
   by side to pick from. `pad-hub.exe --test-covers "name" [key]` logs what each source finds.
-- **Pads in full screen** (button top right, or F11): each pad shows dimmed with **Press Start to
-  Join**. Start joins, left / right picks who's playing (anyone on the Players page, a new player,
-  or Guest) and A / Cross accepts. The first pad to join drives the library (d-pad or left stick
-  moves, A launches, B opens a game's options); if it leaves (Back / Select) or is unplugged, the
-  next pad that joined takes over. Start on a joined pad picks a different player. Hints bottom
-  right are drawn for the pad in control (Xbox letters, PlayStation shapes). Typing uses an
-  on-screen keyboard (A type, B delete, X space, Y done; the arrow keys and Enter work too). Outside
-  full screen it's mouse only.
+- **Joining:** whenever a pad connects (in any interface), its card asks who's playing: left / right
+  picks anyone on the Players page, a new player, Guest, or **Turn this pad off** (switches the pad
+  off: wireless Xbox pads power off, PS4 / PS5 pads on Bluetooth disconnect, wired pads go dark), and
+  A / Cross accepts. This works even while a game has focus; if Pad Hub is in the tray it shows itself
+  without taking focus. With Pad Hub focused, Start on a joined pad picks a different player and
+  Back / Select leaves.
+- **Pads in full screen** (button top right, or F11): the first player to join drives the library
+  (d-pad or left stick moves, A launches, B opens a game's options). If they leave, turn their pad
+  off or unplug it, the others are asked to press Start to take charge. Hints bottom right are drawn
+  for the pad in charge (Xbox letters, PlayStation shapes). Typing uses an on-screen keyboard (A type,
+  B delete, X space, Y done; the arrow keys and Enter work too). Outside full screen menus are mouse
+  only.
 - **Players** page: players run across the top and games down the side, alphabetical. Click a
   name to rename it, x to remove. The players scroll sideways (mouse wheel over them, or the arrows
   at either end) and the games scroll down.
