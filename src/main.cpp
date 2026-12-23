@@ -6,6 +6,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
 #include <wincodec.h>
 #include <dwmapi.h>
@@ -1793,26 +1794,79 @@ static bool AnyJoined()
 static void StartChoosing( Pad &p, JoinState &js );
 static Uint32 g_startTicks = 0;
 
+// A pad that reconnects gets its last player back (by the pad's settings key, for this run)
+struct LastPlayer { std::string name; bool menu = false; };
+static std::map<std::string, LastPlayer> g_lastPlayer;
+
+// Something full screen is in front: a game (exclusive or borderless) or a presentation
+static bool GameInFront()
+{
+	QUERY_USER_NOTIFICATION_STATE st;
+	if ( SUCCEEDED( SHQueryUserNotificationState( &st ) ) && ( st == QUNS_BUSY || st == QUNS_RUNNING_D3D_FULL_SCREEN || st == QUNS_PRESENTATION_MODE ) ) return true;
+	HWND fg = GetForegroundWindow();
+	if ( !fg || fg == HubHwnd() ) return false;
+	RECT r;
+	MONITORINFO mi = {};
+	mi.cbSize = sizeof( mi );
+	if ( !GetWindowRect( fg, &r ) || !GetMonitorInfoW( MonitorFromWindow( fg, MONITOR_DEFAULTTONEAREST ), &mi ) ) return false;
+	wchar_t cls[ 64 ] = {};
+	GetClassNameW( fg, cls, 64 );
+	if ( !wcscmp( cls, L"Progman" ) || !wcscmp( cls, L"WorkerW" ) ) return false;   // the desktop
+	return r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
+}
+
+// Pads may pick a player when Pad Hub is the window in front, or when nothing else is
+// (the desktop or taskbar). Never while a game or any other program has focus.
+static bool PickingAllowed( bool focused )
+{
+	if ( focused ) return true;
+	HWND fg = GetForegroundWindow();
+	if ( !fg ) return true;
+	if ( g_set.hwnd && fg == g_set.hwnd ) return true;
+	wchar_t cls[ 64 ] = {};
+	GetClassNameW( fg, cls, 64 );
+	return !wcscmp( cls, L"Progman" ) || !wcscmp( cls, L"WorkerW" ) || !wcscmp( cls, L"Shell_TrayWnd" );
+}
+
 // Pads that went away are dropped; a pad that just connected picks its player. If the pad
 // in charge of the menu leaves, nobody is until another joined player presses Start.
 static void TidyJoins()
 {
+	for ( auto &p : g_hub.pads )   // note who's in charge of the menu, in case that pad drops
+		for ( auto &lp : g_lastPlayer ) if ( lp.first == p.key ) lp.second.menu = p.id == g_menuPadId;
 	for ( auto it = g_join.begin(); it != g_join.end(); )
 	{
 		bool there = false;
 		for ( auto &p : g_hub.pads ) if ( p.id == it->first ) there = true;
 		it = there ? std::next( it ) : g_join.erase( it );
 	}
+	auto menu = g_join.find( g_menuPadId );
+	if ( menu == g_join.end() || !Joined( menu->second ) ) g_menuPadId.clear();
 	for ( auto &p : g_hub.pads )
 		if ( !g_join.count( p.id ) )
 		{
-			StartChoosing( p, g_join[ p.id ] );
-			// show the hub (without taking focus from a game) so the player can see the choice
+			JoinState &js = g_join[ p.id ];
+			auto last = p.key.empty() ? g_lastPlayer.end() : g_lastPlayer.find( p.key );
+			bool known = false;
+			if ( last != g_lastPlayer.end() )
+			{
+				// back again (e.g. it dropped mid-game): same player, no picking
+				std::vector<std::string> c = JoinChoices();
+				known = std::find( c.begin(), c.end() - 1, last->second.name ) != c.end() - 1;
+			}
+			if ( known )
+			{
+				js.stage = 2;
+				js.name = last->second.name;
+				js.order = ++g_joinOrder;
+				if ( g_menuPadId.empty() && ( last->second.menu || !AnyJoined() ) ) g_menuPadId = p.id;
+				continue;
+			}
+			StartChoosing( p, js );
+			// show the hub so the player can see the choice: never over a game, never taking focus
 			HWND h = HubHwnd();
-			if ( h && !IsWindowVisible( h ) && SDL_GetTicks() - g_startTicks > 3000 ) ShowWindow( h, SW_SHOWNOACTIVATE );
+			if ( h && !IsWindowVisible( h ) && SDL_GetTicks() - g_startTicks > 3000 && !GameInFront() ) ShowWindow( h, SW_SHOWNOACTIVATE );
 		}
-	auto menu = g_join.find( g_menuPadId );
-	if ( menu == g_join.end() || !Joined( menu->second ) ) g_menuPadId.clear();
 }
 
 static void StartChoosing( Pad &p, JoinState &js )
@@ -1837,6 +1891,7 @@ static void AcceptJoin( Pad &p, JoinState &js )
 	js.choice = std::clamp( js.choice, 0, ( int )c.size() - 1 );
 	if ( js.choice == ( int )c.size() - 1 )   // "Turn this pad off"
 	{
+		if ( !p.key.empty() ) g_lastPlayer.erase( p.key );
 		js = JoinState();
 		js.off = true;
 		if ( p.id == g_menuPadId ) g_menuPadId.clear();   // someone else takes charge with Start
@@ -1860,6 +1915,7 @@ static void AcceptJoin( Pad &p, JoinState &js )
 		if ( !others ) g_menuPadId = p.id;
 	}
 	TidyJoins();
+	if ( !p.key.empty() ) g_lastPlayer[ p.key ] = { js.name, false };
 }
 
 // Button names for the pad in control: PlayStation shapes, else letters
@@ -2027,8 +2083,8 @@ static void PadButton( int b )
 
 // Every pad press in full screen: joining, picking who's playing, then (for the pad
 // in control) the menus. Back / Select leaves.
-// Pad presses for joining (any interface): a new pad picks its player straight away, even
-// while a game has focus. Everything else needs Pad Hub focused: Start to join again, Start
+// Pad presses for joining (any interface): a new pad picks its player while Pad Hub or the
+// desktop is in front (never while a game has focus). Everything else needs Pad Hub focused: Start to join again, Start
 // to take charge of the menu when nobody is, Start to pick a different player, Back to
 // leave, and (full screen, for the pad in charge) the menus.
 static void JoinButton( SDL_JoystickID inst, int b, bool focused )
@@ -2037,6 +2093,7 @@ static void JoinButton( SDL_JoystickID inst, int b, bool focused )
 	if ( !p ) return;
 	TidyJoins();
 	JoinState &js = g_join[ p->id ];
+	if ( js.stage == 1 && !PickingAllowed( focused ) ) return;   // a game is in front: its buttons aren't for us
 	if ( js.stage == 1 )
 	{
 		int n = ( int )JoinChoices().size();
@@ -2056,6 +2113,7 @@ static void JoinButton( SDL_JoystickID inst, int b, bool focused )
 	if ( b == 4 && !panel )   // Back / Select: leave
 	{
 		js.stage = 0; js.order = 0;
+		if ( !p->key.empty() ) g_lastPlayer.erase( p->key );
 		if ( p->id == g_menuPadId ) g_menuPadId.clear();
 		return;
 	}
@@ -2587,14 +2645,16 @@ static void ApplyAnchor( bool startup )
 		g_stripSide = ad.row == 0 ? 0 : ad.row == 2 ? 1 : ad.col == 0 ? 2 : ad.col == 2 ? 3 : 0;   // Free: top
 		g_stripAlign = ad.row == 1 ? 0 : ad.col;
 		SDL_SetWindowMinimumSize( g_window, 100, 100 );
-		if ( IsWindowVisible( h ) ) ShowWindow( h, SW_MAXIMIZE );
-		else SetWindowPos( h, nullptr, work.left, work.top, workW, workH, SWP_NOZORDER | SWP_NOACTIVATE );
+		// Maximising also activates a window, so it's only done while Pad Hub is in front;
+		// otherwise (e.g. a pad connecting mid-game) the window is sized without taking focus.
+		if ( IsWindowVisible( h ) && !IsZoomed( h ) && GetForegroundWindow() == h ) ShowWindow( h, SW_MAXIMIZE );
+		else if ( !IsZoomed( h ) ) SetWindowPos( h, nullptr, work.left, work.top, workW, workH, SWP_NOZORDER | SWP_NOACTIVATE );
 		g_scroll = 0;
 		return;
 	}
 	bool leavingFull = g_wasFull;
 	g_wasFull = false;
-	if ( leavingFull && IsZoomed( h ) ) ShowWindow( h, SW_RESTORE );
+	if ( leavingFull && IsZoomed( h ) ) ShowWindow( h, IsWindowVisible( h ) ? SW_SHOWNOACTIVATE : SW_RESTORE );   // restore without taking focus
 
 	if ( a == kAnchorNone )
 	{
@@ -2607,7 +2667,7 @@ static void ApplyAnchor( bool startup )
 		return;
 	}
 
-	if ( IsWindowVisible( h ) && IsZoomed( h ) ) ShowWindow( h, SW_RESTORE );
+	if ( IsWindowVisible( h ) && IsZoomed( h ) ) ShowWindow( h, SW_SHOWNOACTIVATE );   // restore without taking focus
 	int fw, fh;
 	FrameSize( h, &fw, &fh );
 	int availW = workW - fw, availH = workH - fh;

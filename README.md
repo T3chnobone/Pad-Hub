@@ -37,9 +37,11 @@ controller, lobby, profile, score and menu information with any game or tool tha
 - **Joining:** whenever a pad connects (in any interface), its card asks who's playing: left / right
   picks anyone on the Players page, a new player, Guest, or **Turn this pad off** (switches the pad
   off: wireless Xbox pads power off, PS4 / PS5 pads on Bluetooth disconnect, wired pads go dark), and
-  A / Cross accepts. This works even while a game has focus; if Pad Hub is in the tray it shows itself
-  without taking focus. With Pad Hub focused, Start on a joined pad picks a different player and
-  Back / Select leaves.
+  A / Cross accepts. Picking works while Pad Hub or the desktop is in front, never while a game has
+  focus (so in-game presses can't pick by accident); Pad Hub never takes focus, and only shows itself
+  from the tray when no full-screen game is up. A pad that reconnects (say it dropped mid-game) gets
+  its last player back without picking. With Pad Hub focused, Start on a joined pad picks a different
+  player and Back / Select leaves.
 - **Pads in full screen** (button top right, or F11): the first player to join drives the library
   (d-pad or left stick moves, A launches, B opens a game's options). If they leave, turn their pad
   off or unplug it, the others are asked to press Start to take charge. Hints bottom right are drawn
