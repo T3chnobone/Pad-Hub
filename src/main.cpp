@@ -338,7 +338,7 @@ static const Swatch kSwatches[] = {
 	{ "Cyan", 0, 220, 255 }, { "Blue", 0, 50, 255 }, { "Purple", 140, 0, 255 }, { "Pink", 255, 0, 140 }, { "White", 255, 255, 255 },
 };
 
-enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_PSCROLL, HIT_UPDATE, HIT_ADDMENU, HIT_GHGAME, HIT_GHCLOSE, HIT_DISPLAY, HIT_SETAPPLY, HIT_SETCLOSE };
+enum HitKind { HIT_RUMBLE, HIT_TAB, HIT_PADD, HIT_PNAME, HIT_PDEL, HIT_PLINK, HIT_ANCHOR, HIT_TOGGLE, HIT_UIMODE, HIT_GADD, HIT_GLAUNCH, HIT_GDEL, HIT_PICKNAME, HIT_PICKSTEAM, HIT_PICKBACK, HIT_PICKCANCEL, HIT_FULLSCREEN, HIT_KEY, HIT_GMENU, HIT_COVERPICK, HIT_COVERMORE, HIT_COVERCLOSE, HIT_SGDB, HIT_PSCROLL, HIT_UPDATE, HIT_ADDMENU, HIT_GHGAME, HIT_GHCLOSE, HIT_DISPLAY, HIT_SETAPPLY, HIT_SETCLOSE, HIT_SETSCROLL };
 struct Hit { SDL_Rect r; HitKind kind; std::string pad; int arg; int arg2 = 0; };
 static int g_tab = 0;              // 0 controllers (Home), 1 players, 2 settings
 static int g_editPerson = -1;      // person whose name is being typed
@@ -864,6 +864,26 @@ static HMONITOR PreferredMonitor()
 	return nullptr;
 }
 
+// Text wrapped to a width; returns the height used
+static int Para( const std::string &text, int x, int y, int px, bool bold, SDL_Color c, int w )
+{
+	int lineH = ( int )( px * 1.45f ), lines = 0;
+	std::string line, word;
+	auto flush = [ & ]() { UIText( line, x, y + lines * lineH, px, bold, c, 0, w ); ++lines; line.clear(); };
+	for ( size_t i = 0; i <= text.size(); ++i )
+	{
+		char ch = i < text.size() ? text[ i ] : ' ';
+		if ( ch != ' ' ) { word += ch; continue; }
+		if ( word.empty() ) continue;
+		std::string tryLine = line.empty() ? word : line + " " + word;
+		if ( !line.empty() && TextWidth( tryLine, px, bold ) > w ) { flush(); line = word; }
+		else line = tryLine;
+		word.clear();
+	}
+	if ( !line.empty() ) flush();
+	return lines * lineH;
+}
+
 // Changes in the Settings window wait here until Apply (Close throws them away)
 static std::map<std::string, std::string> g_pending;
 
@@ -899,6 +919,8 @@ static void ApplySettings()
 }
 
 static std::string g_sgdbNote;
+static SDL_Rect g_setBar = {};
+static int g_setBarMax = 0;
 static void DrawSettings( int winW, int winH )
 {
 	const int footH = 64;
@@ -930,10 +952,7 @@ static void DrawSettings( int winW, int winH )
 
 	UIText( "Window position", x, y, 19, true, kText );
 	y += 32;
-	UIText( "Pin the window to a corner or edge of the screen.", x, y, 15, false, kMuted, 0, w );
-	UIText( "At the top or bottom the pads sit in one row; at a side,", x, y + 20, 15, false, kMuted, 0, w );
-	UIText( "one column. A corner uses whichever fits bigger.", x, y + 40, 15, false, kMuted, 0, w );
-	y += 72;
+	y += Para( "Pin the window to a corner or edge of the screen. At the top or bottom the pads sit in one row; at a side, one column. A corner uses whichever fits bigger.", x, y, 15, false, kMuted, w ) + 12;
 	std::string cur = Cfg( "anchor", "none" );
 	int curIdx = kAnchorNone;
 	for ( int i = 0; i < 9; ++i ) if ( cur == kAnchors[ i ].key ) curIdx = i;
@@ -964,8 +983,7 @@ static void DrawSettings( int winW, int winH )
 		{
 			UIText( "Display", x, y, 19, true, kText );
 			y += 32;
-			UIText( "With " + std::to_string( mons.size() ) + " displays connected, Pad Hub goes on the one you pick (a separate choice is kept for 2 and for 3 displays).", x, y, 15, false, kMuted, 0, w );
-			y += 30;
+			y += Para( "With " + std::to_string( mons.size() ) + " displays connected, Pad Hub goes on the one you pick (a separate choice is kept for 2 and for 3 displays).", x, y, 15, false, kMuted, w ) + 10;
 			std::string want = Cfg( DisplayKey( mons.size() ) );
 			RECT all = mons[ 0 ].r;
 			for ( auto &m : mons ) { all.left = std::min( all.left, m.r.left ); all.top = std::min( all.top, m.r.top ); all.right = std::max( all.right, m.r.right ); all.bottom = std::max( all.bottom, m.r.bottom ); }
@@ -996,10 +1014,7 @@ static void DrawSettings( int winW, int winH )
 	y += 36;
 	DrawToggle( x, y, w, Cfg( "pads_off_on_exit", "1" ) == "1", "Turn all pads off when Pad Hub quits", 0 );
 	y += 34;
-	UIText( "Wireless Xbox pads power off, and PS4 / PS5 pads on", x + 54, y, 14, false, kMuted, 0, w - 54 );
-	UIText( "Bluetooth are disconnected, which switches them off.", x + 54, y + 19, 14, false, kMuted, 0, w - 54 );
-	UIText( "Wired pads can't power off; their light bars go dark.", x + 54, y + 38, 14, false, kMuted, 0, w - 54 );
-	y += 68;
+	y += Para( "Wireless Xbox pads power off, and PS4 / PS5 pads on Bluetooth are disconnected, which switches them off. Wired pads can't power off; their light bars go dark.", x + 54, y, 14, false, kMuted, w - 54 ) + 10;
 	DrawToggle( x, y, w, Cfg( "keep_led", "1" ) == "1", "Keep light bar colours if a game resets them", 1 );
 	y += 42;
 	DrawToggle( x, y, w, Cfg( "startup" ) == "1", "Start with Windows", 2 );
@@ -1008,14 +1023,13 @@ static void DrawSettings( int winW, int winH )
 	y += 10;
 	UIText( "Cover art", x, y, 19, true, kText );
 	y += 32;
-	UIText( "\"Change cover art\" on a game shows covers from SteamGridDB and OpenRetro.", x, y, 15, false, kMuted, 0, w );
-	UIText( "SteamGridDB also finds each game's year and cover when you add it. It needs your own free API key: sign in there, copy the key, then paste it here.", x, y + 20, 15, false, kMuted, 0, w );
-	y += 52;
+	y += Para( "\"Change cover art\" on a game shows covers from SteamGridDB and OpenRetro. SteamGridDB also finds each game's year and cover when you add it. It needs your own free API key: sign in there, copy the key, then paste it here.", x, y, 15, false, kMuted, w ) + 10;
 	{
 		std::string key = Cfg( "steamgriddb_key" );
 		std::string state = key.empty() ? "SteamGridDB key: not set" : "SteamGridDB key: set (ends in " + key.substr( key.size() - std::min<size_t>( 4, key.size() ) ) + ")";
-		UIText( state, x, y + 6, 15, true, key.empty() ? kMuted : kText, 0, 300 );
-		int bx = x + 300;
+		UIText( state, x, y, 15, true, key.empty() ? kMuted : kText, 0, w );
+		y += 28;
+		int bx = x;
 		const char *labels[ 3 ] = { "Paste key", "Remove", "Get a key" };
 		for ( int i = 0; i < 3; ++i )
 		{
@@ -1027,9 +1041,8 @@ static void DrawSettings( int winW, int winH )
 			bx += r.w + 8;
 		}
 		y += 38;
-		if ( !g_sgdbNote.empty() ) { UIText( g_sgdbNote, x, y, 13, false, kMuted, 0, w ); y += 22; }
-		UIText( "The key is kept in pad-hub.ini next to Pad Hub, on this PC only.", x, y, 13, false, kMuted, 0, w );
-		y += 30;
+		if ( !g_sgdbNote.empty() ) y += Para( g_sgdbNote, x, y, 13, false, kMuted, w ) + 4;
+		y += Para( "The key is kept in pad-hub.ini next to Pad Hub, on this PC only.", x, y, 13, false, kMuted, w ) + 12;
 	}
 
 	y += 10;
@@ -1062,13 +1075,24 @@ static void DrawSettings( int winW, int winH )
 			g_hits.push_back( { r, HIT_UPDATE, "", action } );
 			y += 40;
 		}
-		if ( !status.empty() ) { UIText( status, x, y, 14, st == Update::AVAILABLE, st == Update::FAILED ? kWarn : kText, 0, w ); y += 24; }
-		UIText( "Your settings, games and covers are kept when it updates.", x, y, 13, false, kMuted, 0, w );
-		y += 30;
+		if ( !status.empty() ) y += Para( status, x, y, 14, st == Update::AVAILABLE, st == Update::FAILED ? kWarn : kText, w ) + 4;
+		y += Para( "Your settings, games and covers are kept when it updates.", x, y, 13, false, kMuted, w ) + 12;
 	}
 
 	g_contentH = std::max( y, leftBottom ) + g_scroll - kHeaderH + 16;
 	g_scroll = std::clamp( g_scroll, 0, std::max( 0, g_contentH - viewH ) );
+	if ( g_contentH > viewH )
+	{
+		// scroll bar on the right (mouse wheel scrolls; click the bar to jump)
+		SDL_Rect bar = { winW - 14, kHeaderH + 6, 8, viewH - 12 };
+		int thumbH = std::max( 30, bar.h * viewH / g_contentH );
+		int thumbY = bar.y + ( bar.h - thumbH ) * g_scroll / std::max( 1, g_contentH - viewH );
+		FillRound( bar.x, bar.y, bar.w, bar.h, 4, Rgba( 34, 38, 48 ) );
+		FillRound( bar.x, thumbY, bar.w, thumbH, 4, Hover( bar ) ? kText : kMuted );
+		g_hits.push_back( { { bar.x - 6, bar.y, bar.w + 12, bar.h }, HIT_SETSCROLL, "", 0 } );
+		g_setBar = bar;
+		g_setBarMax = g_contentH - viewH;
+	}
 	int footY = winH - footH;
 	g_hits.erase( std::remove_if( g_hits.begin(), g_hits.end(), [ footY ]( const Hit &h ) { return h.r.y + h.r.h < kHeaderH || h.r.y > footY; } ), g_hits.end() );
 	SDL_RenderSetClipRect( g_ren, nullptr );
@@ -1201,6 +1225,11 @@ static bool SettingsEvent( const SDL_Event &e )
 	{
 		int mx = ( int )( e.button.x / g_drawScale ), my = ( int )( e.button.y / g_drawScale );
 		for ( auto &h : g_hits ) if ( Inside( h.r, mx, my ) ) { hit = h; clicked = true; break; }
+		if ( clicked && hit.kind == HIT_SETSCROLL )   // jump the scroll bar to here
+		{
+			g_scroll = g_setBarMax * std::clamp( my - g_setBar.y, 0, g_setBar.h ) / std::max( 1, g_setBar.h );
+			clicked = false;
+		}
 	}
 	else if ( e.type == SDL_MOUSEWHEEL ) g_scroll -= e.wheel.y * 60;
 	else if ( e.type == SDL_WINDOWEVENT && e.window.event == 11 /* SDL_WINDOWEVENT_LEAVE */ ) g_mouseX = g_mouseY = -1;
@@ -1266,6 +1295,7 @@ static int g_addAppId = 0;                  // from a Steam .url shortcut (new g
 static int g_typeFor = 0;                   // typing: 0 the name, 1 a SteamGridDB search, 2 a cover search, 3 launch options
 static int g_argsGame = -1;                 // launch options being typed for this library index
 static std::string g_typeText;
+static size_t g_typeCaret = 0;              // where typing goes in g_typeText (byte offset)
 static bool g_typeShift = true;
 static int g_menuGame = -1;                 // game options menu open for this library index
 static int g_coverGame = -1;                // cover art picker open for this library index
@@ -1299,6 +1329,7 @@ static void StartTyping( int forWhat, const std::string &init )
 {
 	g_typeFor = forWhat;
 	g_typeText = init;
+	g_typeCaret = init.size();
 	g_typeShift = init.empty() && forWhat != 3;
 	g_addStep = 3;
 	SDL_StartTextInput();
@@ -1343,13 +1374,30 @@ static void TypeBack()   // leave typing without using it
 static void TypeChar( const std::string &c )
 {
 	if ( g_typeText.size() >= 200 ) return;
-	g_typeText += c;
+	g_typeCaret = std::min( g_typeCaret, g_typeText.size() );
+	g_typeText.insert( g_typeCaret, c );
+	g_typeCaret += c.size();
 }
+
+// caret moves by whole UTF-8 characters
+static size_t PrevChar( size_t at ) { if ( !at ) return 0; do --at; while ( at && ( g_typeText[ at ] & 0xC0 ) == 0x80 ); return at; }
+static size_t NextChar( size_t at ) { if ( at >= g_typeText.size() ) return g_typeText.size(); do ++at; while ( at < g_typeText.size() && ( g_typeText[ at ] & 0xC0 ) == 0x80 ); return at; }
+static void CaretLeft() { g_typeCaret = PrevChar( std::min( g_typeCaret, g_typeText.size() ) ); }
+static void CaretRight() { g_typeCaret = NextChar( g_typeCaret ); }
 
 static void TypeBackspace()
 {
-	if ( g_typeText.empty() ) return;
-	do g_typeText.pop_back(); while ( !g_typeText.empty() && ( g_typeText.back() & 0xC0 ) == 0x80 );
+	g_typeCaret = std::min( g_typeCaret, g_typeText.size() );
+	if ( !g_typeCaret ) return;
+	size_t from = PrevChar( g_typeCaret );
+	g_typeText.erase( from, g_typeCaret - from );
+	g_typeCaret = from;
+}
+
+static void TypeDelete()
+{
+	size_t to = NextChar( g_typeCaret );
+	if ( to > g_typeCaret ) g_typeText.erase( g_typeCaret, to - g_typeCaret );
 }
 
 static void AddGameDialog()
@@ -1472,7 +1520,7 @@ static void PollInstall()
 
 // On-screen keyboard rows; the last row is Shift, Space, Delete, Done
 static const char *kKeyRows[ 5 ] = { "1234567890", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM-.:", "_=/\\%\"+,;!" };
-enum { KEY_CHAR, KEY_SPACE, KEY_DEL, KEY_SHIFT, KEY_DONE };
+enum { KEY_CHAR, KEY_SPACE, KEY_DEL, KEY_SHIFT, KEY_DONE, KEY_LEFT, KEY_RIGHT };
 
 static void DrawKeyboard( int x, int y )
 {
@@ -1488,7 +1536,7 @@ static void DrawKeyboard( int x, int y )
 			g_hits.push_back( { k, HIT_KEY, "", ( unsigned char )ch, KEY_CHAR } );
 		}
 	int ry = y + 5 * ( kh + gap );
-	struct { const char *label; int w, kind; } last[] = { { "Shift", 2, KEY_SHIFT }, { "Space", 4, KEY_SPACE }, { "Delete", 2, KEY_DEL }, { "Done", 2, KEY_DONE } };
+	struct { const char *label; int w, kind; } last[] = { { "Shift", 2, KEY_SHIFT }, { "\xE2\x86\x90", 1, KEY_LEFT }, { "\xE2\x86\x92", 1, KEY_RIGHT }, { "Space", 2, KEY_SPACE }, { "Delete", 2, KEY_DEL }, { "Done", 2, KEY_DONE } };
 	int kx = x;
 	for ( auto &l : last )
 	{
@@ -1511,6 +1559,8 @@ static void PressKey( int ch, int kind )
 	case KEY_DEL: TypeBackspace(); break;
 	case KEY_SHIFT: g_typeShift = !g_typeShift; break;
 	case KEY_DONE: FinishTyping(); break;
+	case KEY_LEFT: CaretLeft(); break;
+	case KEY_RIGHT: CaretRight(); break;
 	}
 }
 
@@ -1557,8 +1607,9 @@ static void DrawAddPicker( int winW, int winH )
 		cy += 40;
 		SDL_Rect box = { x + 20, cy, w - 40, 40 };
 		FillRound( box.x, box.y, box.w, box.h, 8, Rgba( 18, 20, 26 ) );
-		int tw = UIText( g_typeText, box.x + 12, box.y + 10, 17, true, kText, 0, box.w - 30 );
-		if ( ( SDL_GetTicks() / 500 ) % 2 == 0 ) Fill( box.x + 14 + tw, box.y + 10, 2, 21, kText );
+		UIText( g_typeText, box.x + 12, box.y + 10, 17, true, kText, 0, box.w - 30 );
+		int cw = TextWidth( g_typeText.substr( 0, std::min( g_typeCaret, g_typeText.size() ) ), 17, true );
+		if ( ( SDL_GetTicks() / 500 ) % 2 == 0 ) Fill( box.x + 14 + std::min( cw, box.w - 30 ), box.y + 10, 2, 21, kText );
 		cy += 56;
 		if ( g_typeFor == 3 ) { UIText( "Like Steam: options are passed to the game; %command% stands for the game.", x + 20, cy - 10, 12, false, kMuted, 0, w - 40 ); cy += 14; }
 		if ( osk ) DrawKeyboard( x + ( w - ( 10 * 46 - 6 ) ) / 2, cy );
@@ -1955,6 +2006,8 @@ static void PadButton( int b )
 		if ( b == 1 ) { if ( g_typeText.empty() ) TypeBack(); else TypeBackspace(); }
 		else if ( b == 2 ) PressKey( 0, KEY_SPACE );
 		else if ( b == 3 || b == 6 ) FinishTyping();
+		else if ( b == 9 ) CaretLeft();    // left shoulder
+		else if ( b == 10 ) CaretRight();  // right shoulder
 	}
 	else if ( b == 1 )
 	{
@@ -2950,6 +3003,16 @@ int WINAPI wWinMain( HINSTANCE inst, HINSTANCE, PWSTR, int )
 				else if ( g_addStep == 3 ) TypeChar( e.text.text );
 				break;
 			case SDL_KEYDOWN:
+				if ( g_addStep == 3 && ( e.key.sym == 0x40000050 || e.key.sym == 0x4000004F || e.key.sym == 0x4000004A || e.key.sym == 0x4000004D || e.key.sym == 127 ) )
+				{
+					// typing: Left / Right / Home / End move the text cursor, Delete removes after it
+					if ( e.key.sym == 0x40000050 ) CaretLeft();
+					else if ( e.key.sym == 0x4000004F ) CaretRight();
+					else if ( e.key.sym == 0x4000004A ) g_typeCaret = 0;
+					else if ( e.key.sym == 0x4000004D ) g_typeCaret = g_typeText.size();
+					else TypeDelete();
+					break;
+				}
 				if ( JoinActive() && ( e.key.sym >= 0x4000004F && e.key.sym <= 0x40000052 ) )
 				{
 					// arrow keys move around like the d-pad (on-screen keyboard, panels, library)

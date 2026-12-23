@@ -44,7 +44,7 @@ controller, lobby, profile, score and menu information with any game or tool tha
   (d-pad or left stick moves, A launches, B opens a game's options). If they leave, turn their pad
   off or unplug it, the others are asked to press Start to take charge. Hints bottom right are drawn
   for the pad in charge (Xbox letters, PlayStation shapes). Typing uses an on-screen keyboard (A type,
-  B delete, X space, Y done; the arrow keys and Enter work too). Outside full screen menus are mouse
+  B delete, X space, Y done, shoulders move the text cursor; the arrow keys and Enter work too). While typing, the Left / Right / Home / End keys move the text cursor. Outside full screen menus are mouse
   only.
 - **Players** page: players run across the top and games down the side, alphabetical. Click a
   name to rename it, x to remove. The players scroll sideways (mouse wheel over them, or the arrows
