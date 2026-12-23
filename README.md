@@ -6,12 +6,64 @@ controller, lobby, profile, score and menu information with any game or tool tha
 - **Window:** shows every connected pad with its picture (Xbox 360, PS4, PS5; other pads use the
   closest picture, faded), its battery, and what the connected games say about it (player, profile, team,
   menu control).
-- **PS4 / PS5:** pick a light bar colour from the swatches or the R/G/B sliders. The colour is
-  remembered per pad (by serial) in `pad-hub.ini`. "Default" hands it back to SDL's player colour.
-- **Xbox 360:** Windows lights the ring quadrant from the pad's XInput slot. The hub reads that slot
-  and shows the same quadrant lit on the picture and on a larger ring badge. No driver swap is needed
-  or done, so the hub can't change which quadrant is lit.
+- **PS4 / PS5:** each card shows the light bar's colour on the picture and by name. Games set it
+  through the hub (`led` command); until one does, the card shows SDL's default colour for the pad's
+  player number. The colour can't be changed from the hub window.
+- **Xbox 360:** Windows lights the ring quadrant from the pad's XInput slot. The hub reads XInput
+  itself and matches each pad to its slot, then shows the same quadrant lit on the picture and on a
+  larger ring badge. (SDL's player index is not the slot: SDL reads Xbox pads through Raw Input and
+  numbers every pad, PS ones included, in the order they were found.) With one Xbox pad the match is
+  instant; with several, press any button on a pad and its card picks up the right quadrant. No driver
+  swap is needed or done, so the hub can't change which quadrant is lit.
 - **Rumble** buzzes a pad so you can tell which one it is. Pressing any button on a pad flashes its card.
+- **Interface** (Settings): **Minimal** shows small pad cards and nothing else; **Pads** shows full pad
+  cards and the **Players** page; **Full** maximises the window, puts the pads in a strip along the
+  anchored edge, and fills the rest with a **game library** (alphabetical). **+ Add game** (beside the
+  heading) offers **Browse...** for an exe or shortcut on this PC, or **Compatible Pad Hub games via
+  GitHub**: repositories on github.com/T3chnobone with a Windows release zip (ones tagged with the
+  topic `pad-hub` are listed first as ready). Installing unpacks the latest release into `games\<repo>\`
+  next to Pad Hub and adds its exe (a `padhub.json` in the zip, `{"exe": "bin/game.exe", "name": "..."}`,
+  picks the exe; otherwise the biggest exe is used).
+  Adding a game asks you to pick its name (folder, exe or file details, or type your own), then
+  which **SteamGridDB** game it is (or search for something else, or none); that fills in its year
+  and cover. Without a SteamGridDB key the second step is skipped. Steam isn't used. Right-click a
+  game (or press B on it) for **Launch**, **Scrape** (pick the name and game again), **Change cover
+  art**, **Launch options** (like Steam's: text is passed to the game, and `%command%` stands for the
+  game, e.g. `start /high %command% -windowed`) and **Remove**.
+- **Cover art** comes from **SteamGridDB** (community grids; needs your own free API key: copy it
+  from steamgriddb.com, then **Paste key** in Settings; it's kept in `pad-hub.ini` on this PC only)
+  and **OpenRetro** (box art from openretro.org, mostly Amiga and other retro systems), shown side
+  by side to pick from. `pad-hub.exe --test-covers "name" [key]` logs what each source finds.
+- **Joining:** whenever a pad connects (in any interface), its card asks who's playing: left / right
+  picks anyone on the Players page, a new player, Guest, or **Turn this pad off** (switches the pad
+  off: wireless Xbox pads power off, PS4 / PS5 pads on Bluetooth disconnect, wired pads go dark), and
+  A / Cross accepts. Picking works while Pad Hub or the desktop is in front, never while a game has
+  focus (so in-game presses can't pick by accident); Pad Hub never takes focus, and only shows itself
+  from the tray when no full-screen game is up. A pad that reconnects (say it dropped mid-game) gets
+  its last player back without picking. With Pad Hub focused, Start on a joined pad picks a different
+  player and Back / Select leaves.
+- **Pads in full screen** (button top right, or F11): the first player to join drives the library
+  (d-pad or left stick moves, A launches, B opens a game's options). If they leave, turn their pad
+  off or unplug it, the others are asked to press Start to take charge. Hints bottom right are drawn
+  for the pad in charge (Xbox letters, PlayStation shapes). Typing uses an on-screen keyboard (A type,
+  B delete, X space, Y done, shoulders move the text cursor; the arrow keys and Enter work too). While typing, the Left / Right / Home / End keys move the text cursor. Outside full screen menus are mouse
+  only.
+- **Players** page: players run across the top and games down the side, alphabetical. Click a
+  name to rename it, x to remove. The players scroll sideways (mouse wheel over them, or the arrows
+  at either end) and the games scroll down.
+- **Settings** opens in its own window (the Settings tab, or the tray menu), sized to fit the screen, in two
+  columns when wide. Changes wait for **Apply**; **Close** without applying discards them. **Check for updates**
+  looks for a newer release on GitHub; if there is one, **Download and install** fetches it, swaps
+  the files in (settings, games and covers stay) and restarts Pad Hub. Releases are built by
+  `.github/workflows/release.yml` when a version tag like `v0.2.0` is pushed.
+- **Display** (Settings, with 2 or 3 displays): pick the display Pad Hub goes on; a separate choice
+  is kept for 2 and for 3 displays, and it moves when a display is plugged in or out.
+- **Settings**: pin the window to any screen corner, the top, bottom, left or right edge, or leave
+  it free. At the top or bottom the pads sit in one row; at a side, one column; in a corner, whichever
+  fits bigger. If they still don't fit, the window is drawn smaller (down to 60%) and then scrolls.
+  The same page has **Turn all pads off when Pad Hub quits** (on by default): wireless Xbox pads are
+  powered off through XInput, PS4/PS5 pads on Bluetooth are disconnected (which switches them off), and
+  wired pads have their light bars turned off.
 
 ## Running
 
@@ -19,9 +71,10 @@ controller, lobby, profile, score and menu information with any game or tool tha
 the build copies both.
 
 - Closing the window keeps the hub running in the tray. Click the tray icon to open it again, or
-  right-click it for **Start with Windows**, **Keep light bar colours if a game resets them**, and **Quit**.
+  right-click it for **Settings**, **Start with Windows**, **Keep light bar colours if a game resets them**, and **Quit**.
 - Launching the exe again opens the running hub instead of starting a second one.
 - `--background` starts hidden in the tray (this is what Start with Windows uses).
+- `--quit` tells the running hub to quit (turning pads off), e.g. before replacing the exe.
 - `--demo` adds four fake pads; `--snapshot file.png --demo` renders one frame to a PNG and exits.
 - A log is written to `pad-hub.log` next to the exe.
 
@@ -37,9 +90,9 @@ cmake --build build --config Release
 `-A Win32` matches the 32-bit SDL2.dll that the GoldenEye: Source mod ships (copied from
 `PADHUB_SDL2_DLL`). For a 64-bit build, use `-A x64` and point `PADHUB_SDL2_DLL` at a 64-bit SDL2.dll.
 
-## People
+## Players
 
-The **People** page links one person's profile names across games ("Anthony" is Bond in
+The **Players** page links one person's profile names across games ("Anthony" is Bond in
 GoldenEye and ANTHONY in Micro Machines). Click **+ Add person**, type a name, then use **< >**
 in each game's column to pick that person's profile there. A game's column appears once it has
 connected and sent its profile list. Saved in `people.json` next to the exe.

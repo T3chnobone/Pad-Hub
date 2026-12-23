@@ -23,7 +23,9 @@ struct Pad
 	bool hasLed = false;
 	bool ledSet = false;         // hub has a colour for it (user pick or a game's request)
 	Uint8 led[ 3 ] = { 0, 0, 0 };
-	int playerIndex = -1;        // SDL player index; for XInput pads this is the XInput slot (0-3)
+	int playerIndex = -1;        // SDL player index (SDL's own numbering, not the XInput slot)
+	int xinputSlot = -1;         // XInput slot 0-3 Windows gave the pad (lights the 360 ring), -1 until known
+	int slotCandidate = -1, slotVotes = 0;   // a different slot the pad's buttons keep matching
 	int power = -1;              // SDL_JoystickPowerLevel
 	Uint32 lastPress = 0;        // ticks of the last button press, to flash the card
 	Uint32 lastLedApply = 0;
@@ -64,6 +66,8 @@ public:
 	void OnDeviceRemoved( SDL_JoystickID inst );
 	void OnButton( SDL_JoystickID inst );
 	void Tick( Uint32 now );     // sockets, battery, LED keep-alive, broadcasts
+	void TurnPadsOff();          // on quit: lights off, wireless pads powered off where Windows allows
+	void TurnPadOff( Pad &pad ); // the same for one pad
 
 	void AddDemoPads();
 
@@ -109,6 +113,7 @@ private:
 	Pad *Resolve( const Json &m, bool allowPlayer );
 	const Pad *Resolve( const Json &m, bool allowPlayer ) const { return const_cast<Hub *>( this )->Resolve( m, allowPlayer ); }
 	void ApplyPlayerLeds();
+	void UpdateXInputSlots( Uint32 now );
 	void Handle( HubClient &c, const std::string &line );
 	void Send( HubClient &c, const Json &j );
 	void Reply( HubClient &c, const char *type, const char *msg );
@@ -133,6 +138,8 @@ private:
 	std::map<std::string, std::pair<int, Json>> m_values;
 	bool m_dirty = true;
 	Uint32 m_lastPowerPoll = 0;
+	Uint32 m_lastSlotScan = 0;
+	bool m_slotConnected[ 4 ] = {};
 	std::map<std::string, std::string> m_settings;
 	std::wstring m_settingsPath;
 	std::wstring m_peoplePath;

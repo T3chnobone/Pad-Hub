@@ -23,6 +23,7 @@ typedef Sint32 SDL_JoystickID;
 
 struct SDL_Rect { int x, y, w, h; };
 struct SDL_FPoint { float x, y; };
+struct SDL_FRect { float x, y, w, h; };
 struct SDL_Color { Uint8 r, g, b, a; };
 struct SDL_Vertex { SDL_FPoint position; SDL_Color color; SDL_FPoint tex_coord; };
 struct SDL_JoystickGUID { Uint8 data[16]; };
@@ -53,7 +54,7 @@ enum
 
 	SDL_WINDOWEVENT_CLOSE = 14,
 
-	SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_RESIZABLE = 0x20, SDL_WINDOW_SHOWN = 0x4,
+	SDL_WINDOW_HIDDEN = 0x8, SDL_WINDOW_INPUT_FOCUS = 0x200, SDL_WINDOW_FULLSCREEN_DESKTOP = 0x1001, SDL_WINDOW_RESIZABLE = 0x20, SDL_WINDOW_SHOWN = 0x4,
 	SDL_WINDOWPOS_CENTERED = 0x2FFF0000,
 	SDL_RENDERER_ACCELERATED = 2, SDL_RENDERER_PRESENTVSYNC = 4,
 	SDL_BLENDMODE_BLEND = 1,
@@ -86,8 +87,10 @@ enum
 	X( SDL_ShowWindow, void, ( SDL_Window * ), 1 ) \
 	X( SDL_HideWindow, void, ( SDL_Window * ), 1 ) \
 	X( SDL_RaiseWindow, void, ( SDL_Window * ), 1 ) \
+	X( SDL_SetWindowFullscreen, int, ( SDL_Window *, Uint32 ), 1 ) \
 	X( SDL_RestoreWindow, void, ( SDL_Window * ), 1 ) \
 	X( SDL_GetWindowFlags, Uint32, ( SDL_Window * ), 1 ) \
+	X( SDL_GetWindowID, Uint32, ( SDL_Window * ), 1 ) \
 	X( SDL_SetWindowMinimumSize, void, ( SDL_Window *, int, int ), 1 ) \
 	X( SDL_SetWindowIcon, void, ( SDL_Window *, SDL_Surface * ), 0 ) \
 	X( SDL_CreateRGBSurfaceWithFormatFrom, SDL_Surface *, ( void *, int, int, int, int, Uint32 ), 0 ) \
@@ -101,8 +104,10 @@ enum
 	X( SDL_RenderFillRect, int, ( SDL_Renderer *, const SDL_Rect * ), 1 ) \
 	X( SDL_RenderDrawRect, int, ( SDL_Renderer *, const SDL_Rect * ), 1 ) \
 	X( SDL_RenderCopy, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Rect *, const SDL_Rect * ), 1 ) \
+	X( SDL_RenderCopyF, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Rect *, const SDL_FRect * ), 1 ) \
 	X( SDL_RenderGeometry, int, ( SDL_Renderer *, SDL_Texture *, const SDL_Vertex *, int, const int *, int ), 1 ) \
 	X( SDL_RenderSetClipRect, int, ( SDL_Renderer *, const SDL_Rect * ), 1 ) \
+	X( SDL_RenderSetScale, int, ( SDL_Renderer *, float, float ), 1 ) \
 	X( SDL_RenderPresent, void, ( SDL_Renderer * ), 1 ) \
 	X( SDL_RenderReadPixels, int, ( SDL_Renderer *, const SDL_Rect *, Uint32, void *, int ), 1 ) \
 	X( SDL_CreateTexture, SDL_Texture *, ( SDL_Renderer *, Uint32, int, int, int ), 1 ) \
@@ -125,6 +130,7 @@ enum
 	X( SDL_GameControllerName, const char *, ( SDL_GameController * ), 1 ) \
 	X( SDL_GameControllerGetType, int, ( SDL_GameController * ), 1 ) \
 	X( SDL_GameControllerGetPlayerIndex, int, ( SDL_GameController * ), 1 ) \
+	X( SDL_GameControllerGetButton, Uint8, ( SDL_GameController *, int ), 1 ) \
 	X( SDL_GameControllerSetPlayerIndex, void, ( SDL_GameController *, int ), 1 ) \
 	X( SDL_GameControllerGetVendor, Uint16, ( SDL_GameController * ), 1 ) \
 	X( SDL_GameControllerGetProduct, Uint16, ( SDL_GameController * ), 1 ) \
